@@ -38,7 +38,7 @@ _STATE = Path(__file__).resolve().parent.parent / "state" / "titles.json"
 _STREAM_LOAD_MIN_BYTES = 1024 * 1024
 # 单集布尔字段：落盘时省略 False 值，读盘时补默认 False（见 _compact_brief）。
 _EP_BOOL_FIELDS = ("direct", "resolve", "redirect", "xsrc", "t4",
-                   "catvod", "drpy")
+                   "catvod", "drpy", "idj")
 
 
 def _compact_brief(brief: dict) -> dict:

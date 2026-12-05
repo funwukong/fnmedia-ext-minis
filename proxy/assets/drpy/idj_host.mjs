@@ -505,10 +505,7 @@ function filterStreams(result) {
   });
   if (kept.length === result.streams.length) return result;
   const out = Object.assign({}, result, { streams: kept });
-  if (!kept.length) {
-    throw hostError("E_PROXY_UNSUPPORTED", "插件所有播放线路都需要当前宿主尚未支持的原生代理能力");
-  }
-  return out;
+  return kept.length ? out : null; // 全部需代理处理 → 视为无可用流
 }
 
 export async function handleIdjRequest(req) {

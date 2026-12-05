@@ -1030,8 +1030,7 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
     from app import _resolve_dduo_with_fallback, _resolve_drpy, _resolve_idj, ext_client
     target_mode = playback_mode(picked)
     if target_mode == "idj":
-        if not await _resolve_idj(picked):
-            return picked
+        await _resolve_idj(picked)
     # >>> PRIVATE:DRPY
     if features.DRPY and target_mode == "drpy":
         await _resolve_drpy(picked)

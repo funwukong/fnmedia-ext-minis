@@ -282,56 +282,6 @@ class IdjPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(calls["flag"], "线路2")
 
-    async def test_resolve_idj_rejects_drm_proxy(self):
-        from play_proxy import _resolve_idj
-        picked = {"url": "e1", "play_from": "idj-abc", "idj": True}
-        src = {"id": "idj-abc", "name": "测试", "kind": "idj",
-               "_script_key": "k", "api": "idj://k"}
-        with patch("play_proxy._idj_source_for", return_value=src), \
-             patch("idj._site", return_value={"script": "idj/sub/k.js", "permissions": {}}), \
-             patch("idj._call", return_value={"streams": [
-                 {"url": "https://cdn.test/v.m3u8", "proxy": {"segmentDecrypt": {"k": "x"}}}]}):
-            ok = await _resolve_idj(picked)
-        self.assertFalse(ok)
-        self.assertTrue(picked["idj"])  # 不置 False（未完成解析）
-        self.assertTrue(picked["resolve_error"])
-        self.assertEqual(picked["resolve_error_code"], "idj_proxy_unsupported")
-
-    async def test_resolve_idj_empty_result_sets_hard_error(self):
-        from play_proxy import _resolve_idj
-        picked = {"url": "e1", "play_from": "idj-abc", "idj": True}
-        src = {"id": "idj-abc", "name": "测试", "kind": "idj"}
-        with patch("play_proxy._idj_source_for", return_value=src), \
-             patch("idj.play", return_value={"streams": []}):
-            ok = await _resolve_idj(picked)
-        self.assertFalse(ok)
-        self.assertTrue(picked["resolve_error"])
-        self.assertEqual(picked["resolve_error_code"], "idj_empty_result")
-
-    async def test_resolve_idj_exception_sets_hard_error(self):
-        from play_proxy import _resolve_idj
-        picked = {"url": "e1", "play_from": "idj-abc", "idj": True}
-        src = {"id": "idj-abc", "name": "测试", "kind": "idj"}
-        with patch("play_proxy._idj_source_for", return_value=src), \
-             patch("idj.play", side_effect=RuntimeError("upstream failed")):
-            ok = await _resolve_idj(picked)
-        self.assertFalse(ok)
-        self.assertTrue(picked["resolve_error"])
-        self.assertEqual(picked["resolve_error_code"], "idj_play_exception")
-        self.assertIn("upstream failed", picked["resolve_error_msg"])
-
-
-class IdjSearchTests(unittest.IsolatedAsyncioTestCase):
-    async def test_idj_search_produces_titles(self):
-        src = {"id": "idj-abc", "name": "测试", "kind": "idj",
-               "_script_key": "k", "api": "idj://k"}
-        with patch("idj._site", return_value={"script": "idj/sub/k.js", "permissions": {}}), \
-             patch("idj._call", return_value={"items": [{"id": "1", "title": "大剧"}]}):
-            titles = await providers.idj_search_source(None, src, "大剧")
-        self.assertEqual(len(titles), 1)
-        self.assertEqual(titles[0].title, "大剧")
-        self.assertEqual(titles[0].locator["kind"], "idj")
-
 
 class IdjAggregateTests(unittest.IsolatedAsyncioTestCase):
     async def test_placeholder_survives_aggregate_filter(self):

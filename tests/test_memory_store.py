@@ -22,7 +22,7 @@ def _ep(i, url="http://cdn.example.com/vod", headers=None):
             {"Referer": url + "/", "User-Agent": UA},
             "redirect": False, "xsrc": False, "play_from": "",
             "t4": False, "episode_key": "", "catvod": False,
-            "drpy": False}
+            "drpy": False, "idj": False}
 
 
 def _brief(guid, n_eps=3, title="T"):

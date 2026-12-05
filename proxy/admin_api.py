@@ -1981,16 +1981,8 @@ async def ext_source_export():
             "standalone": bool(s.get("standalone", False)),
             "loose_filter": bool(s.get("loose_filter", False)),
         })
-    scripts: dict[str, str] = {}
-    if idj:
-        try:
-            import idj as _idjmod
-            idj, scripts = _idjmod.export_payload(idj)
-        except Exception:  # noqa: BLE001
-            _log.debug("source export: idj payload failed", exc_info=True)
     return {"code": 0, "msg": "", "data": {
-        "version": 3, "sources": out, "idj_sources": idj,
-        "idj_scripts": scripts}}
+        "version": 2, "sources": out, "idj_sources": idj}}
 
 
 # >>> PRIVATE:IDJ
@@ -2070,31 +2062,14 @@ async def ext_source_import_file(request: Request):
     idj_raw = body.get("idj_sources")
     if idj_raw is None and isinstance(body.get("data"), dict):
         idj_raw = body["data"].get("idj_sources")
-    idj_scripts = body.get("idj_scripts")
-    if idj_scripts is None and isinstance(body.get("data"), dict):
-        idj_scripts = body["data"].get("idj_scripts")
     if not isinstance(raw, list):
         return JSONResponse({"code": 400, "msg": "JSON 需含 sources 数组"},
                             status_code=400)
     added, skipped, noncms = 0, 0, 0
     idj_report = {"candidates": 0, "added": 0, "updated": 0, "added_names": []}
     if isinstance(idj_raw, list) and idj_raw:
-        rows = [x for x in idj_raw if isinstance(x, dict)]
-        # 先按导出包恢复脚本与 registry（带 site 元数据），再注册资源站行；
-        # site/script_b64 不写进 config（脚本正文不进配置文件）。
-        try:
-            import idj as _idjmod
-            _idjmod.import_payload(rows, idj_scripts or {})
-        except Exception:  # noqa: BLE001
-            _log.debug("import-file: idj payload restore failed", exc_info=True)
-        clean_rows = []
-        for x in rows:
-            y = dict(x)
-            y.pop("site", None)
-            y.pop("script_b64", None)
-            clean_rows.append(y)
         idj_report = config.import_idj_sources(
-            clean_rows)
+            [x for x in idj_raw if isinstance(x, dict)])
     for it in raw:
         if not isinstance(it, dict):
             continue

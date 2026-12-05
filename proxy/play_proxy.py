@@ -2356,15 +2356,7 @@ def _idj_source_for(picked: dict) -> dict | None:
 async def _resolve_idj(picked: dict) -> bool:
     vid = picked.get("url", "")
     source = _idj_source_for(picked)
-    if not vid:
-        picked["resolve_error"] = True
-        picked["resolve_error_code"] = "idj_episode_missing"
-        picked["resolve_error_msg"] = "idj 播放失败：剧集标识为空"
-        return False
-    if not source:
-        picked["resolve_error"] = True
-        picked["resolve_error_code"] = "idj_source_missing"
-        picked["resolve_error_msg"] = "idj 播放失败：插件源不存在或已停用"
+    if not vid or not source:
         return False
     try:
         import idj as _idjmod
@@ -2373,48 +2365,22 @@ async def _resolve_idj(picked: dict) -> bool:
         streams = res.get("streams") if isinstance(res, dict) else res
         if not isinstance(streams, list):
             streams = [streams] if isinstance(streams, dict) else []
-        saw_stream = False
-        saw_invalid_url = False
-        saw_unsupported = False
         for stream in streams:
             if not isinstance(stream, dict):
                 continue
-            saw_stream = True
             url = str(stream.get("url") or stream.get("src") or "").strip()
             if not re.match(r"^https?://", url, re.I):
-                saw_invalid_url = True
                 continue
             if any(stream.get(k) for k in ("proxy", "hlsKey", "segmentDecrypt", "drm", "rewriteHosts")):
-                saw_unsupported = True
                 continue
             picked["url"] = url
             picked["idj"] = False
-            picked.pop("resolve_error", None)
-            picked.pop("resolve_error_code", None)
-            picked.pop("resolve_error_msg", None)
             picked["headers"] = {k: v for k, v in (stream.get("headers") or {}).items()
                                   if str(k).lower() in {"user-agent", "referer", "origin"}}
             picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", url, re.I))
             return True
-        picked["resolve_error"] = True
-        if saw_unsupported:
-            picked["resolve_error_code"] = "idj_proxy_unsupported"
-            picked["resolve_error_msg"] = "idj 播放失败：插件线路需要当前宿主尚未支持的代理能力"
-        elif saw_invalid_url:
-            picked["resolve_error_code"] = "idj_invalid_url"
-            picked["resolve_error_msg"] = "idj 播放失败：插件未返回有效的 HTTP 媒体地址"
-        elif saw_stream:
-            picked["resolve_error_code"] = "idj_no_usable_stream"
-            picked["resolve_error_msg"] = "idj 播放失败：插件没有可用线路"
-        else:
-            picked["resolve_error_code"] = "idj_empty_result"
-            picked["resolve_error_msg"] = "idj 播放失败：插件返回空结果"
-    except Exception as exc:
-        picked["resolve_error"] = True
-        picked["resolve_error_code"] = "idj_play_exception"
-        picked["resolve_error_msg"] = f"idj 播放解析失败：{type(exc).__name__}: {exc}"
-        _log.warning("_resolve_idj failed: source=%s episode=%s err=%s",
-                     source.get("id"), vid, exc, exc_info=True)
+    except Exception:
+        _log.debug("_resolve_idj failed", exc_info=True)
     return False
 
 
