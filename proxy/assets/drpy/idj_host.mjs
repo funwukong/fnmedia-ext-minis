@@ -93,11 +93,10 @@ async function httpRequest(opts, _site) {
     ? res.headers.getSetCookie() : [];
   res.headers.forEach((v, k) => { flat[k] = v; });
   if (setCookies.length) cookieJar.absorb(setCookies, res.url || url.href);
-  let bodyOut = text;
-  if (text && /json/i.test(String(res.headers.get("content-type") || "")) && method !== "HEAD") {
-    try { bodyOut = JSON.parse(text); } catch (_) {}
-  }
-  return { status: res.status, url: res.url, headers: flat, body: bodyOut };
+  // body 恒为原始字符串：对齐 App PluginGlue，插件侧自行 JSON.parse。
+  // 自动 parse 会让插件侧 JSON.parse(String(obj)) 变成 "[object Object]"。
+  const bodyOut = text;
+  return { status: res.status, url: res.url, headers: flat, body: bodyOut, body_text: text, text: text, data: bodyOut, raw: text };
 }
 
 // ---------------- HTML（cheerio） ----------------
@@ -426,12 +425,7 @@ function makeHost(site) {
         const s = storageFor(site);
         const key = String(k);
         if (!s.map.has(key)) return null;
-        const v = s.map.get(key);
-        // 兼容字符串化存储：尝试还原 JSON
-        if (typeof v === "string") {
-          try { return JSON.parse(v); } catch (_) { return v; }
-        }
-        return v;
+        return s.map.get(key);
       },
       set: (k, v) => {
         const s = storageFor(site);
@@ -519,12 +513,14 @@ export async function handleIdjRequest(req) {
   }
   const arg = args.length ? args[0] : {};
   try {
-    const result = await fn(arg);
+    const result = await fn.call(rec.plugin, arg);
     if (method === "play") {
       return { ok: true, result: filterStreams(result === undefined ? null : result) };
     }
     return { ok: true, result: result === undefined ? null : result };
   } catch (e) {
-    return { ok: false, code: (e && e.code) || "E_INTERNAL", message: String((e && e.message) || e) };
+    return { ok: false, code: (e && e.code) || "E_INTERNAL",
+      message: String((e && e.message) || e)
+        + " | stack: " + String((e && e.stack) || "").slice(0, 600) };
   }
 }
