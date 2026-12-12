@@ -473,32 +473,12 @@ html[data-hide-score] .qbadge{font-size:10px}
         </div>
       </div>
 
-            <div class="card">
-        <div class="card-title">安装验收
-          <span class="muted sm" style="font-weight:400;margin-left:auto">
-            <button type="button" class="btn small" onclick="runInstallCheck()">运行检查</button>
-            <button type="button" class="btn small" onclick="startAcceptance()">开始播放验收</button>
-            <button type="button" class="btn small" onclick="downloadAcceptanceReport()">下载报告</button>
-            <button type="button" class="btn small" onclick="copyAcceptanceReport()">复制报告</button>
-          </span>
-        </div>
-        <p class="card-sub">装到 NAS 后先「运行检查」确认接管链路完整；再点「开始播放验收」，然后在电视/手机走一遍
-          首页→搜索→详情→起播→拖动→续播，最后「下载报告」即可一次性拿到本次验收记录。</p>
-        <pre id="installCheckResult" class="log" style="max-height:260px">尚未检查</pre>
-      </div>
-
       <div class="card">
         <div class="card-title">虚拟媒体库</div>
         <p class="card-sub">两个方向：① 各类目热门资源（豆瓣真实榜单，点击搜源播放）；② 海量片库（资源站分类深翻）。</p>
         <div class="lib-grid" id="ovLibs"><div class="muted sm">加载中…</div></div>
       </div>
 
-
-      <div class="card">
-        <div class="card-title">本设备识别 <span class="badge" id="ovClientKind">-</span></div>
-        <div class="hint" id="ovClient">读取中…</div>
-        <div class="muted sm" id="ovClientUa" style="word-break:break-all"></div>
-      </div>
 
       <div class="card">
         <div class="card-title">实时播放诊断
@@ -652,11 +632,11 @@ html[data-hide-score] .qbadge{font-size:10px}
 
       <div class="card">
         <div class="card-title">🍅 红果剧场</div>
-        <p class="card-sub">红果短剧独立虚拟库，只分流红果数据，不与其它源聚合。引擎已内嵌（免 Docker、免另行部署），打开开关自动拉起并建库；需 NAS 已安装 Node.js v24 应用。默认关闭：不拉起引擎、不抓取、不显示。</p>
+        <p class="card-sub">内嵌引擎，免 Docker；需 Node.js v24。</p>
         <label class="switch-row">
           <input type="checkbox" id="hgdjEnabled" onchange="saveHgdjCfg()"/>
           <span>启用红果剧场
-            <span class="sub">首次打开需等建库（约 1 分钟），之后在媒体库列表出现「红果剧场」</span></span>
+            <span class="sub">首次建库约 1 分钟</span></span>
         </label>
         <label class="field" style="max-width:280px">
           <span>解密缓存上限（MB，0=不限）</span>
@@ -1217,19 +1197,8 @@ html[data-hide-score] .qbadge{font-size:10px}
       </div>
 
       <div class="card">
-        <div class="card-title">🗄️ 配置备份与恢复</div>
-        <p class="card-sub">导出内容会自动脱敏。恢复前先预览差异，敏感字段保留当前设备值。</p>
-        <div class="btn-row">
-          <button class="small primary" onclick="exportConfigBackup()">导出脱敏配置</button>
-          <label class="btn small">选择备份文件<input type="file" id="configRestoreFile" accept=".json" class="file-input" onchange="previewConfigRestore(this)"></label>
-        </div>
-        <div id="configRestorePreview" class="hint" style="white-space:pre-wrap;margin-top:8px"></div>
-        <button id="configRestoreApply" class="small danger" style="display:none;margin-top:8px" onclick="applyConfigRestore()">确认恢复预览中的配置</button>
-      </div>
-
-      <div class="card">
         <div class="card-title">一键重置</div>
-        <p class="card-sub">清空所有设置与已导入的资源站列表，回到初始状态。重置前会自动先下载一份脱敏配置备份；重置后可在「资源站」里用「恢复内置」找回内置源，备份文件可在上方「配置备份与恢复」导回。</p>
+        <p class="card-sub">清空所有设置与已导入的资源站列表，回到初始状态。重置后可在「资源站」里用「恢复内置」找回内置源。</p>
         <div class="btn-row">
           <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
         </div>

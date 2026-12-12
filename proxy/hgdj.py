@@ -949,7 +949,7 @@ async def diagnose() -> list[dict]:
         kick_refresh()
     checks.append({"name": "库内片单", "ok": total() > 0,
                    "detail": f"{total()} 部"
-                   + (f"，最近建库 {_last_fetch_stats}" if _last_fetch_stats else "")})
+                  })
     if _last_play:
         checks.append({"name": "最近播放", "ok": bool(_last_play.get("ok")),
                        "detail": str(_last_play.get("detail") or "")})
