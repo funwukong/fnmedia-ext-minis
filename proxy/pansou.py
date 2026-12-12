@@ -57,9 +57,10 @@ PANSOU_LINE = "builtin-pansou::PanSou网盘高清"
 PANSOU_LABEL = "🎞️网盘高清（PanSou）"
 
 # 自托管 PanSou 搜索实例：地址/云类型/超时/条数全部走配置
-# （上游 pansou.py 同款配置键）。默认地址仅作兜底，实例不可达时用户可在
-# 管理页「网盘登录」里换成自己的实例。
-_DEFAULT_PANSOU_URL = "https://bus.wulii.eu.cc"
+# （上游 pansou.py 同款配置键）。地址默认留空（旧默认指向第三方实例，
+# 等于把搜索词发给陌生服务器）；未填地址时网盘搜索线不提供，用户在
+# 管理页「网盘登录」填自己的实例后启用。
+_DEFAULT_PANSOU_URL = ""
 
 
 def _pansou_cfg(key: str, default):
@@ -157,16 +158,32 @@ _PANSOU_TASKS: dict[str, "asyncio.Task"] = {}
 _PANSOU_METRICS_LOCK = threading.Lock()
 _PANSOU_METRICS = {"runs": 0, "search_ms": 0.0, "resolve_ms": 0.0,
                    "search_ok": 0, "resolve_ok": 0, "failed": 0,
-                   "waiting_login": 0}
+                   "waiting_login": 0, "search_error": 0}
+# 最近一次 PanSou 搜索失败（P1-D10）：搜索失败与“搜到 0 条”是两种状态，
+# 原先都返回 []，管理页无法区分“实例挂了”还是“确实没资源”。
+# 只记最近一条（kind/title/ts），供 _pansou_metrics_snapshot 透出。
+_PANSOU_LAST_ERROR: dict = {}
+
+
+def _pansou_record_search_error(kind: str, title: str) -> None:
+    with _PANSOU_METRICS_LOCK:
+        _PANSOU_METRICS["search_error"] = \
+            _PANSOU_METRICS.get("search_error", 0) + 1
+        _PANSOU_LAST_ERROR.clear()
+        _PANSOU_LAST_ERROR.update(
+            {"kind": kind, "title": title, "ts": time.time()})
+
 
 def _pansou_metrics_snapshot(reset: bool = False) -> dict:
     with _PANSOU_METRICS_LOCK:
         out = dict(_PANSOU_METRICS)
         out["avg_search_ms"] = round(out["search_ms"] / max(1, out["runs"]), 1)
         out["avg_resolve_ms"] = round(out["resolve_ms"] / max(1, out["resolve_ok"]), 1)
+        out["last_search_error"] = dict(_PANSOU_LAST_ERROR)
         if reset:
             for k in _PANSOU_METRICS:
                 _PANSOU_METRICS[k] = 0
+            _PANSOU_LAST_ERROR.clear()
         return out
 
 
@@ -244,7 +261,15 @@ def _is_pansou_line_name(line: str) -> bool:
 
 
 def _pansou_available() -> bool:
-    """手动线是否可提供：任一网盘驱动模块在即可（公开构建剥离后为 False）。"""
+    """手动线是否可提供：开关开、已填实例地址、且任一网盘驱动模块在。
+
+    旧实现只看驱动模块，pansou_enabled 是死开关、地址留空也会挂线
+    然后搜索必失败；现在三者齐备才提供网盘搜索线。
+    """
+    if not _pansou_cfg("pansou_enabled", True):
+        return False
+    if not _pansou_base_url():
+        return False
     for key in _PAN_ORDER:
         if _pan_module(key) is not None:
             return True
@@ -545,6 +570,9 @@ def _pansou_search(title: str, index: int = 0, _transport=None) -> list[str]:
     title = (title or "").strip()
     if not title:
         return []
+    if not _pansou_base_url():
+        _pansou_record_search_error("not_configured", title)
+        return []
     try:
         with httpx.Client(timeout=_pansou_timeout(),
                           transport=_transport) as client:
@@ -556,20 +584,26 @@ def _pansou_search(title: str, index: int = 0, _transport=None) -> list[str]:
     except Exception:
         _log.debug("_pansou_search request failed: title=%s", title,
                    exc_info=True)
+        _pansou_record_search_error("request", title)
         return []
     if resp.status_code >= 400:
         _log.debug("_pansou_search http error: title=%s status=%s",
                    title, resp.status_code)
+        _pansou_record_search_error(f"http_{resp.status_code}", title)
         return []
     try:
         payload = resp.json()
     except Exception:
         _log.debug("_pansou_search non-json response: title=%s", title,
                    exc_info=True)
+        _pansou_record_search_error("non_json", title)
         return []
     if not isinstance(payload, dict) or payload.get("code", 0) != 0:
         _log.debug("_pansou_search bad code: title=%s code=%s", title,
                    payload.get("code") if isinstance(payload, dict) else None)
+        _pansou_record_search_error(
+            f"bad_code_{payload.get('code') if isinstance(payload, dict) else 'non_dict'}",
+            title)
         return []
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -621,6 +655,9 @@ def _pansou_search_rows(title: str, _transport=None) -> list[tuple[str, str, str
     title = (title or "").strip()
     if not title:
         return []
+    if not _pansou_base_url():
+        _pansou_record_search_error("not_configured", title)
+        return []
     try:
         with httpx.Client(timeout=_pansou_timeout(),
                           transport=_transport) as client:
@@ -631,14 +668,20 @@ def _pansou_search_rows(title: str, _transport=None) -> list[tuple[str, str, str
                       "res": "merge", "src": _pansou_src()})
     except Exception:
         _log.debug("_pansou_search_rows request failed", exc_info=True)
+        _pansou_record_search_error("request", title)
         return []
     if resp.status_code >= 400:
+        _pansou_record_search_error(f"http_{resp.status_code}", title)
         return []
     try:
         payload = resp.json()
     except Exception:
+        _pansou_record_search_error("non_json", title)
         return []
     if not isinstance(payload, dict) or payload.get("code", 0) != 0:
+        _pansou_record_search_error(
+            f"bad_code_{payload.get('code') if isinstance(payload, dict) else 'non_dict'}",
+            title)
         return []
     data = payload.get("data")
     if not isinstance(data, dict):

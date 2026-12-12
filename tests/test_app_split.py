@@ -47,7 +47,7 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/v1/stream'),
     (('GET', 'HEAD'), '/v/api/v1/media/range/{mg}'),
     (('POST',), '/v/api/v1/play/play'),
-    (('GET',), '/v/media/online/hgdj/{series_guid}.mp4'),
+    (('GET', 'HEAD'), '/v/media/online/hgdj/{series_guid}.mp4'),
     (('GET',), '/v/media/online/{mg}/direct'),
     (('POST',), '/v/api/v1/person/list/{guid}'),
     (('POST',), '/v/api/v1/play/record'),
@@ -74,6 +74,8 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/admin/token'),
     (('POST',), '/v/api/ext/admin/login'),
     (('POST',), '/v/api/ext/admin/token/rotate'),
+    (('POST',), '/v/api/ext/admin/token/reveal'),
+    (('POST',), '/v/api/ext/admin/token/setup'),
     (('GET',), '/v/api/ext/config/export'),
     (('GET',), '/v/api/ext/cache/auto-clear'),
     (('GET',), '/v/api/ext/source-quality'),
@@ -104,6 +106,9 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/lib/visibility'),
     (('POST',), '/v/api/ext/lib/order'),
     (('POST',), '/v/api/ext/hot/refresh'),
+    (('POST',), '/v/api/ext/hgdj/diagnose'),
+    (('POST',), '/v/api/ext/hgdj/install-node'),
+    (('POST',), '/v/api/ext/hgdj/refresh'),
     (('GET',), '/v/api/ext/online'),
     (('POST',), '/v/api/ext/config/restore-preview'),
     (('POST',), '/v/api/ext/config/restore'),
@@ -132,6 +137,12 @@ BASELINE_ROUTES = [
     # idj1 插件导入与启停（实际注册在 CMS 导入之前）
     (('POST',), '/v/api/ext/source/import-idj'),
     (('GET',), '/v/api/ext/idj/status'),
+    (('POST',), '/v/api/ext/idj/subscription-update'),
+    (('POST',), '/v/api/ext/idj/subscription-remove'),
+    (('POST',), '/v/api/ext/idj/bulk-toggle'),
+    (('POST',), '/v/api/ext/idj/health-probe'),
+    (('POST',), '/v/api/ext/idj/dedupe'),
+    (('POST',), '/v/api/ext/idj/standalone-clear'),
     (('POST',), '/v/api/ext/idj/remote-toggle'),
     (('POST',), '/v/api/ext/idj/remote-remove'),
     (('POST',), '/v/api/ext/source/import-file'),
@@ -222,7 +233,7 @@ def test_split_modules_import_standalone():
     import lib_inject
     assert admin_api.admin_router is not None
     assert len(hls_race.hls_router.routes) == 6
-    assert len(admin_api.admin_router.routes) == 126  # +4 验收 +1 源质量 +1 自动清理状态 +4 idj1 插件管理
+    assert len(admin_api.admin_router.routes) == 135  # +4 验收 +1 源质量 +1 自动清理状态 +4 idj1 插件管理 +6 idj 订阅优化 +3 红果检测/补装/重建
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

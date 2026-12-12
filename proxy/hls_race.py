@@ -929,6 +929,85 @@ def _race_candidates(picked: dict, seed: str = "") -> list[dict]:
 
     cands.sort(key=rank)
     return cands
+# idj1 线路可播过滤预算（秒）：单条 8 秒、总预算 15 秒。
+# 单条超时必须由 sidecar 内执行（_resolve_idj 的 timeout 参数直达
+# Sidecar.call，超时即杀进程放锁），绝不能用 asyncio.wait_for 包
+# _resolve_idj：wait_for 只取消等待方不取消跑 sidecar 的线程，超
+# 时的 play() 会继续占着串行锁，后面的线排队等锁、逐个 5 秒超时被
+# 误判成死线——实测症状就是只剩第一条线（见 2026-12-05 ai_adult）。
+_IDJ_FILTER_PER_LINE = 8.0
+_IDJ_FILTER_TOTAL = 15.0
+_IDJ_PROBE_TIMEOUT = 5.0
+
+
+async def _probe_playable_url(url: str, headers: dict) -> bool:
+    """解出的媒体地址是否真能取到流：Range 取 1KB，2xx 且非 HTML
+    报错页即算可播。Range 被拒（403/405/416）时退一次不带 Range 的
+    GET 再判。只做可达性验证，不下载正片。"""
+    hdrs = dict(headers or {})
+    try:
+        async with httpx.AsyncClient(timeout=_IDJ_PROBE_TIMEOUT,
+                                     follow_redirects=True) as client:
+            r = await client.get(url, headers={**hdrs, "Range": "bytes=0-1023"})
+            if r.status_code in (403, 405, 416):
+                r = await client.get(url, headers=hdrs)
+            if r.status_code not in (200, 206):
+                return False
+            ctype = str(r.headers.get("content-type") or "").lower()
+            if "text/html" in ctype:
+                body = bytes(r.content[:16])
+                return body.startswith(b"#EXTM3U")
+            return True
+    except (httpx.HTTPError, OSError, ValueError):
+        _log.debug("_probe_playable_url failed: %s", url, exc_info=True)
+        return False
+
+
+async def _filter_idj_playable(targets: list[dict]) -> list[dict]:
+    """idj 线路可播过滤：逐条调 _resolve_idj（副本），只留能解出
+    http(s) 媒体地址且地址探活通过的线。单条 8 秒（sidecar 内超时，
+    超时即放锁，不拖垮后续线路）、总预算 15 秒；已证实不可播的
+    丢掉，未及检查的保留；一条都没留下时原样返回全部（fail-open，
+    不把菜单置空）。非 idj 线原样保留。"""
+    from app import _resolve_idj  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    if not targets:
+        return targets
+    deadline = time.monotonic() + _IDJ_FILTER_TOTAL
+    kept: list[dict] = []
+    for t in targets:
+        if not t.get("idj"):
+            kept.append(t)
+            continue
+        if time.monotonic() >= deadline:
+            # 预算用完：未及检查的线保留，不误伤可播线。
+            kept.append(t)
+            continue
+        cand = dict(t)
+        try:
+            ok = await _resolve_idj(cand, timeout=_IDJ_FILTER_PER_LINE)
+        except Exception:
+            _log.debug("_filter_idj_playable resolve failed: line=%s",
+                       t.get("line"), exc_info=True)
+            ok = False
+        if (ok and isinstance(cand.get("url"), str)
+                and cand["url"].startswith(("http://", "https://"))):
+            # 只解出地址不够：地址本身可能是 403/过期/错误页，探活
+            # 一次再留线，否则菜单上留一条点进去转圈的死线。
+            if await _probe_playable_url(cand["url"], cand.get("headers") or {}):
+                kept.append(t)
+            else:
+                _log.info("idj line filtered out as unplayable (probe failed): line=%s",
+                          t.get("line"))
+        else:
+            _log.info("idj line filtered out as unplayable: line=%s",
+                      t.get("line"))
+    if not kept:
+        # 一条都没解出：fail-open，原样返回全部，不把菜单置空。
+        _log.warning("idj playable filter kept none, keeping all lines")
+        return targets
+    return kept
+
+
 async def _ensure_playable(picked: dict, request: Request,
                            auto: bool = False) -> dict:
     """取流前确保目标可播。
@@ -943,7 +1022,11 @@ async def _ensure_playable(picked: dict, request: Request,
     from app import _autofail_on, _fastest_on, _fixed_line_direct_on, _line_is_bad, _race_fastest, _resolve_if_needed  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     if not picked or not picked.get("online_guid"):
         return picked
-    if auto and _autofail_on() and _fastest_on():
+    # idj1 插件不竞速：插件 play() 是串行 sidecar 调用，竞速测不出
+    # 真实流速，反而把多个插件调用排进队列拖慢起播；跳过预测直出与
+    # 并行竞速，只按顺序探活当前线，失败再顺序故障切换（下方 _find_playable）。
+    if (auto and _autofail_on() and _fastest_on()
+            and playback_mode(picked) != "idj"):
         direct = trusted_predicted_target(picked)
         if direct is not None:
             _log.info("预测零竞速直出: 《%s》%s 选用 %s，跳过竞速",
@@ -1028,6 +1111,11 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
 
     from app import _resolve_dduo_with_fallback, _resolve_drpy, _resolve_idj, ext_client
+    # 红果线（官方同款）：整库 HEVC，Web/App 播放器直链 MP4 会转圈报错；
+    # 默认给 resolver 地址补 mode=hls，内核转码 H.264 HLS 分片。
+    _hg_url = str(picked.get("url") or "")
+    if "hongguo_web" in _hg_url and "mode=" not in _hg_url:
+        picked["url"] = _hg_url + ("&" if "?" in _hg_url else "?") + "mode=hls"
     target_mode = playback_mode(picked)
     if target_mode == "idj":
         if not await _resolve_idj(picked):
@@ -1048,6 +1136,14 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
             picked["url"] = real
             picked["redirect"] = False
             picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", real, re.I))
+            picked.pop("resolve_error", None)
+            picked.pop("resolve_error_code", None)
+            picked.pop("resolve_error_msg", None)
+        else:
+            # 2A/P1-D3：跳转解析失败即定论，不占位转圈。
+            picked["resolve_error"] = True
+            picked["resolve_error_code"] = "redirect_resolve_failed"
+            picked["resolve_error_msg"] = "跳转解析失败：未得到真实播放地址"
     if picked and picked.get("resolve"):
         # 网盘分享链接：先走转存分支（上游同款），失败再退回网页嗅探。
         # 顺序不能反 —— providers.resolve_share 只认网页播放页，对网盘分享
@@ -1067,6 +1163,14 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
             if real:
                 picked["url"] = real
                 picked["resolve"] = False
+                picked.pop("resolve_error", None)
+                picked.pop("resolve_error_code", None)
+                picked.pop("resolve_error_msg", None)
+            else:
+                # 2A/P1-D3：网盘转存与网页嗅探均失败即定论，不占位转圈。
+                picked["resolve_error"] = True
+                picked["resolve_error_code"] = "share_resolve_failed"
+                picked["resolve_error_msg"] = "分享链接解析失败：未找到可播地址"
     return picked
 
 
@@ -2054,13 +2158,21 @@ async def hls_preset(mg: str, request: Request):
             hls_targets.append(t)
     if not hls_targets:
         return _err_response("no hls line", 404, "no_hls_line")
+    # idj1 只显示可播线路：有 idj 线时逐条解析，只保留能解出真实
+    # 媒体地址的 idj 线；非 idj 线不受影响。用户已显式选线时不滤
+    # （单条线是用户自己的选择，死活由 main 判定）。
+    if not explicit_line and any(t.get("idj") for t in hls_targets):
+        hls_targets = await _filter_idj_playable(hls_targets)
 
     # 分辨率探测模块已搁置：线路菜单只显示线路名，不追加分辨率标签。
     idx = int(picked.get("index", 0) or 0)
 
     # 自动起播：把上一次竞速选出的最快线排到首位（稳定用线）；用户显式选线时不动顺序
     # 冻结：最快线记忆仍是首要顺序；线路卡的种子只作次级 tiebreak，绝不盖过最快线。
-    auto_mode = (not explicit_line) and _fastest_on()
+    # idj1 插件不竞速：首变体不带 auto=1（main 见 auto=1 才会跑竞速），
+    # 菜单也不按最快线记忆排序。
+    auto_mode = ((not explicit_line) and _fastest_on()
+                 and playback_mode(picked) != "idj")
     seed_line = request.query_params.get("seed_line") or ""
     if auto_mode:
         fast = remembered_fast_line(picked)
@@ -2177,25 +2289,36 @@ def _first_variant(text: str, base: str) -> str | None:
     return urllib.parse.urljoin(base, uri)
 
 
+# 取清单/分片单次操作的总耗时上限（秒，2A/P1-D5）：_fetch_playlist 与
+# 分片重试共享该预算，不再按“次数×单次超时”累到 120–135 秒。
+_FETCH_TOTAL_BUDGET = 60.0
+
+
 async def _fetch_playlist(request: Request, url: str, headers: dict,
                           tries: int = 3, timeout: float = 15.0,
-                          picked: dict | None = None):
+                          picked: dict | None = None,
+                          deadline: float | None = None):
     """抓取并跟随嵌套 master，返回最终媒体列表文本与其基准 URL。失败返回 (None,url)。
 
     失败原因记到 picked["_fetch_fail_reason"]（异常类型名或 HTTP <状态码>），
     供播放链诊断用；picked 为 None 时只记日志。
+    deadline：总耗时上限（loop.time() 绝对时间戳）；不传时默认 60 秒
+    （2A/P1-D5）。网盘 45s 超时只在首次尝试足额使用，后续尝试受剩余
+    预算压缩，总耗时封顶 60 秒。
     """
     # 网盘播放代理首次需转存+实时换链，给更宽裕的超时
     from app import ext_get_retry  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     if "/v/api/ext/pan/" in url and timeout <= 15.0:
         timeout = 45.0
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + _FETCH_TOTAL_BUDGET
     cur, text = url, None
     for _ in range(4):
         try:
             # 必须传 timeout（网盘线路上面算出的 45s）；写死 15.0 会让
             # 转存耗时 16~19s 的网盘清单被砍掉 → 换线 → 「该线路文件不存在」。
             r = await ext_get_retry(request, cur, headers, tries=tries,
-                                    timeout=timeout)
+                                    timeout=timeout, deadline=deadline)
         except Exception as exc:
             # 抓取失败即整表失败，调用方据此换线；记异常类型与 URL 形态，不记完整地址。
             _log.warning("playlist fetch failed: error=%s url=%s m3u8=%s",
@@ -2266,7 +2389,7 @@ async def hls_main(mg: str, request: Request):
         # 期间一律回占位 HLS（200），绝不返回 4xx/5xx 锁死菜单；普通 main 仍按
         # v0.2.42 不用无限占位掩盖“未找到片源”。
         if phwait:
-            return _placeholder_playlist_response(mg)
+            return _placeholder_or_502(mg)
         if failed_g:
             return Response("暂无可用在线片源", status_code=503)
         return Response("not found", status_code=404)
@@ -2338,7 +2461,7 @@ async def hls_main(mg: str, request: Request):
             # 上游 v0.2.42/v0.2.70：普通 CMS 抓流失败直接报错，不返回假 HLS 造成无限占位；
             # 爬虫等慢源仍保留占位自愈通道（后台找线，下次轮询切正片）。
             if _is_slow_line(picked):
-                return _placeholder_playlist_response(mg)
+                return _placeholder_or_502(mg, _ph_key(mg, picked))
 
             return _err_response("fetch fail upstream", 502,
                                  "fetch_fail")
@@ -2349,6 +2472,7 @@ async def hls_main(mg: str, request: Request):
 
             # 预判为 HLS、解析后实为 mp4：302 到直链代理（direct 复用已解析结果）
             q = urllib.parse.urlencode({"line": picked["line"], "index": picked["index"]})
+            _placeholder_budget_clear(_ph_key(mg, picked))
             return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}", status_code=302)
         # 真实时长（resume3-duration）：手头已是最终媒体清单，EXTINF 求和
         # 后缓存到集记录上，供下次 play/info / stream/list / play/list
@@ -2369,6 +2493,7 @@ async def hls_main(mg: str, request: Request):
                     body2 = await _get_playlist_cached(mg, alt, request)
                     if body2 and body2 is not _NOT_HLS:
 
+                        _placeholder_budget_clear(_ph_key(mg, alt))
                         return Response(body2, media_type="application/vnd.apple.mpegurl",
                                         headers={"Cache-Control": "no-cache",
                                                  "Access-Control-Allow-Origin": "*"})
@@ -2381,7 +2506,7 @@ async def hls_main(mg: str, request: Request):
             # 普通源仍让客户端 3 秒后重试，不返回占位视频（上游 v0.2.42）。
             if _is_slow_line(picked):
 
-                return _placeholder_playlist_response(mg)
+                return _placeholder_or_502(mg, _ph_key(mg, picked))
             # running：让客户端稍候重试，不返回错误清单
 
             return Response("正在为你寻找可用线路…", status_code=503,
@@ -2392,6 +2517,7 @@ async def hls_main(mg: str, request: Request):
             # 播出成功：取流域复活（只清取流级计数，搜索级计数不动）。
             sourcehealth.record(_sk, True, level="stream")
 
+        _placeholder_budget_clear(_ph_key(mg, picked))
         return Response(body, media_type="application/vnd.apple.mpegurl",
                         headers={"Cache-Control": "no-cache",
                                  "Access-Control-Allow-Origin": "*"})
@@ -2427,7 +2553,7 @@ async def hls_main(mg: str, request: Request):
                 _log.debug("hls_main pansou title failed", exc_info=True)
         if _title:
             _pansou_manual_arm(mg, _title, _pidx)
-        return _placeholder_playlist_response(mg)
+        return _placeholder_or_502(mg, _ph_key(mg, picked))
 
     # 起播策略（上游 v1.0.0）：
     #  - 普通 CMS 直链：同步等到真清单，每次 main 独立执行，不做外层单飞合并，
@@ -2454,7 +2580,7 @@ async def hls_main(mg: str, request: Request):
         if picked.get("resolve_error"):
             return Response(picked.get("resolve_error_msg") or "规则解析失败",
                             status_code=502)
-        return _placeholder_playlist_response(mg)
+        return _placeholder_or_502(mg, bk)
 
 
 def _cors_preflight() -> Response:
@@ -2597,6 +2723,60 @@ def _placeholder_playlist_response(mg: str = "", live: bool = True) -> Response:
                     headers={"Cache-Control": "no-store",
                              "Access-Control-Allow-Origin": "*",
                              "X-fnmedia-Placeholder": "1"})
+
+
+# ---- 占位总预算（2A/P1-D3）----
+# 慢线解析失败时占位 HLS 让客户端无限转圈：自首次占位起 90 秒或 30 次
+# 轮询后改返 502 + 可读错误，客户端不再无限等待。按「集+线路」记
+# （mg|line|index），换线即重新计时；占位只在 _placeholder_or_502
+# 这一处出口记账，_placeholder_playlist_response 本身保持纯函数
+# （测试直接调用它断言占位内容，不受预算影响）。
+_PH_BUDGET_SECONDS = 90.0
+_PH_BUDGET_POLLS = 30
+_PH_BUDGET_MAX_KEYS = 512
+_PH_BUDGET: dict[str, tuple[float, int]] = {}  # key -> (首次占位时间, 已轮询次数)
+
+
+def _ph_key(mg: str, picked: dict | None) -> str:
+    """占位预算 key：mg|line|index；picked 为空时只用 mg。"""
+    if not picked:
+        return mg
+    return f"{mg}|{picked.get('line')}|{picked.get('index', 0)}"
+
+
+def _placeholder_budget_check(key: str) -> tuple[bool, int, float]:
+    """占位预算检查：返回 (是否超限, 已轮询次数, 已耗时秒)。
+    首次调用登记起始时间；超限时清掉该 key（下次占位重新计时）。"""
+    now = time.time()
+    first, polls = _PH_BUDGET.get(key, (now, 0))
+    polls += 1
+    if now - first > _PH_BUDGET_SECONDS or polls > _PH_BUDGET_POLLS:
+        _PH_BUDGET.pop(key, None)
+        return True, polls, now - first
+    if len(_PH_BUDGET) >= _PH_BUDGET_MAX_KEYS:
+        # 容量封顶：删最旧的一批（按起始时间）。
+        for k in sorted(_PH_BUDGET, key=lambda k: _PH_BUDGET[k][0])[:64]:
+            _PH_BUDGET.pop(k, None)
+    _PH_BUDGET[key] = (first, polls)
+    return False, polls, now - first
+
+
+def _placeholder_budget_clear(key: str) -> None:
+    """出正片后清掉该 key 的占位记账，下次播放重新计时。"""
+    _PH_BUDGET.pop(key, None)
+
+
+def _placeholder_or_502(mg: str, key: str = "") -> Response:
+    """占位 HLS（预算内）或超限 502。key 为空时按 mg 计。"""
+    k = key or mg
+    exceeded, polls, elapsed = _placeholder_budget_check(k)
+    if exceeded:
+        _log.info("placeholder budget exceeded: key=%s polls=%s elapsed=%.1fs",
+                  k, polls, elapsed)
+        return _err_response(
+            "线路解析超时（占位已达 90 秒上限），请换线或重试", 502,
+            "placeholder_timeout")
+    return _placeholder_playlist_response(mg)
 
 
 def _variant_stream_inf(target: dict, i: int) -> str:
@@ -2832,8 +3012,10 @@ async def hls_seg(mg: str, request: Request):
             return _streamed
     _seg_t0 = time.time()
     try:
-        # 分片在播放中途持续拉取，对瞬时抖动必须重试，否则单次失败播放器直接报错
-        r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
+        # 分片在播放中途持续拉取，对瞬时抖动必须重试，否则单次失败播放器直接报错。
+        # 总耗时封顶 60 秒（2A/P1-D5），不再按 4×30 秒累到 120 秒。
+        r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0,
+                                deadline=asyncio.get_running_loop().time() + _FETCH_TOTAL_BUDGET)
     except Exception as exc:
         _log.warning("seg fetch fail %s %s", type(exc).__name__,
                      urllib.parse.urlsplit(src_url).netloc)
@@ -2934,7 +3116,9 @@ async def hls_compact(mg: str, request: Request):
     if request.headers.get("range"):
         fwd["Range"] = request.headers["range"]
     try:
-        r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
+        # 分片总耗时封顶 60 秒（2A/P1-D5），不再按 4×30 秒累到 120 秒。
+        r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0,
+                                deadline=asyncio.get_running_loop().time() + _FETCH_TOTAL_BUDGET)
     except Exception as exc:  # noqa: BLE001
         _log.warning("hls compact seg fail %s", type(exc).__name__)
         return Response("seg fail", status_code=502)

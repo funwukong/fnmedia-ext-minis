@@ -156,7 +156,14 @@ def serve(gateway_sock: Path, upstream_sock: Path) -> None:
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(gateway_sock))
-    os.chmod(gateway_sock, 0o666)
+    # 0o660 并沿用 upstream socket 的组（nginx 所在组）：本机任意 UID
+    # 不再能直达管理 API；改组失败回退 0o666 不断服务（同 supervise）。
+    try:
+        os.chown(gateway_sock, -1, upstream_sock.stat().st_gid)
+        os.chmod(gateway_sock, 0o660)
+    except OSError:
+        print("[fnmedia-gateway] socket 改组/改权失败，回退 0o666", flush=True)
+        os.chmod(gateway_sock, 0o666)
     server.listen(64)
     print(f"[fnmedia-gateway] {gateway_sock} -> {upstream_sock}", flush=True)
     while True:

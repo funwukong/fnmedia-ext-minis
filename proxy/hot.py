@@ -353,13 +353,16 @@ class HotCache:
 
     async def refresh(self, store_obj=None, force: bool = False) -> dict[str, Any]:
         from config import config
-        if self._refreshing and not force:
-            return self.status()
-        loop = asyncio.get_running_loop()
-        if self._task and not self._task.done() and not force:
+        # single-flight（P1-C7）：与 charts.py 同口径。force=True 只表示
+        # “无在途刷新时立即拉取”，不绕过在途合并；两处守卫原先均有
+        # `and not force`，两次 force=True 可并发执行 collect_hot()，
+        # 先完成的 finally 会把结果写到后一次的 Future 上。
+        if self._refreshing and self._task and not self._task.done():
             return await self._task
+        loop = asyncio.get_running_loop()
         self._refreshing = True
-        self._task = loop.create_future()
+        task_future = loop.create_future()
+        self._task = task_future
         try:
             if not config.read("hot_library_enabled", True):
                 with self._lock:
@@ -399,9 +402,13 @@ class HotCache:
                 self._meta["last_error"] = err
                 result = self.get()
         finally:
+            # 只清理自己的 Future（P1-C7）：原先无条件置 _refreshing=False
+            # 并写 self._task，两个并发 refresh 会互相覆盖对方的结果。
             self._refreshing = False
-            if self._task and not self._task.done():
-                self._task.set_result(result)
+            if not task_future.done():
+                task_future.set_result(result)
+            if self._task is task_future:
+                self._task = None
         return result
 
 

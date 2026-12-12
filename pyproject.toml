@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fnmedia-ext"
-version = "1.2.0"
+dynamic = ["version"]
 description = "飞牛影视（fnOS trim.media）在线资源扩展：可逆接管插件"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,3 +20,8 @@ pythonpath = ["proxy"]
 
 [tool.setuptools]
 py-modules = []
+
+# 版本号单点化（3A）：唯一真源是仓库根 VERSION 文件；pyproject 不再
+# 硬编码 version，setuptools 打包时从 VERSION 读。
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}

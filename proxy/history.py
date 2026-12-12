@@ -69,6 +69,9 @@ _SNAPSHOT_KEYS = (
 )
 # 单条快照（含剧集被播放那一集的线路信息）的软上限，超出则不存 lines（只留元信息）。
 _SNAPSHOT_MAX_BYTES = 64 * 1024
+# history 落盘总字节上限（P2-22）：原先只限条数（500 条/桶），单条
+# 64KB、单用户可达 32MB。落盘时总量超 4MB 即按 updated_at 删最旧。
+_HISTORY_MAX_BYTES = 4 * 1024 * 1024
 # 每条历史只快照这一集的线路条目，避免把几百集的整剧 lines 全量塞进 history。
 _SNAPSHOT_EP_LINES = 6
 
@@ -368,11 +371,9 @@ class History:
         self._load()
 
     def _load(self):
-        try:
-            j = json.loads(_STATE.read_text())
-        except (OSError, ValueError):
-            _log.debug("_load failed", exc_info=True)
-            j = {}
+        # 主文件损坏回退 .bak1/.bak2（write_state_json 轮转备份）
+        import netutil as _netutil
+        j = _netutil.read_state_json(_STATE)
         if "users" in j and isinstance(j.get("users"), dict):
             self._users = {u: _Bucket(v) for u, v in j["users"].items()
                            if isinstance(v, dict) and not u.startswith("__adopted_")}
@@ -409,16 +410,39 @@ class History:
                     recs = _Bucket(keep)
                     self._users[u] = recs
                 users[u] = recs
-            tmp = _STATE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(
-                {"users": users, "adopted": sorted(self._adopted)},
+            # P2-22：总字节上限——序列化后超 4MB 即按 updated_at 删最旧，
+            # 直至总量回到上限内（至少保留每用户最新 1 条）。
+            payload_users = users
+            while True:
+                blob = json.dumps(
+                    {"users": payload_users, "adopted": sorted(self._adopted)},
+                    ensure_ascii=False)
+                if len(blob.encode("utf-8")) <= _HISTORY_MAX_BYTES:
+                    break
+                # 找到最旧的一条删掉。
+                oldest = None
+                for u, recs in payload_users.items():
+                    for k, v in recs.items():
+                        ts = v.get("updated_at", 0) if isinstance(v, dict) else 0
+                        if oldest is None or ts < oldest[0]:
+                            oldest = (ts, u, k)
+                if oldest is None:
+                    break
+                _, ou, ok = oldest
+                payload_users[ou].pop(ok, None)
+                if not payload_users[ou]:
+                    payload_users.pop(ou, None)
+                if not payload_users:
+                    break
+            import netutil as _netutil
+            _netutil.write_state_json(_STATE, json.dumps(
+                {"users": payload_users, "adopted": sorted(self._adopted)},
                 ensure_ascii=False))
-            tmp.replace(_STATE)
             self._dirty = False
             self._last_flush = now
         except Exception:
-            _log.debug("_flush_locked failed", exc_info=True)
-            pass
+            # 用户数据落盘失败不能静默：直接 warning（低频事件）
+            _log.warning("history flush failed", exc_info=True)
 
     def flush(self):
         with _LOCK:
@@ -676,6 +700,9 @@ class History:
             return self._lookup_locked(bucket, item_guid)
 
     def all(self, user: str | None = None) -> list[dict]:
+        # P2-21：读路径上只在 _dirty 时落盘，且落盘不在全局锁内做磁盘 IO。
+        # 原先 all() 在持有 _LOCK 时调 _flush_locked(force=True)，磁盘
+        # 写盘期间全部 history 操作被堵住。
         with _LOCK:
             u = current_user() if user is None else str(user or "")
             if u:
@@ -683,8 +710,12 @@ class History:
                 self._adopt_global_if_needed(u, bucket)
             else:
                 bucket = self._users.get("", {})
-            self._flush_locked(force=True)
-            return self._dedup_locked(bucket)
+            need_flush = self._dirty
+            result = self._dedup_locked(bucket)
+        if need_flush:
+            with _LOCK:
+                self._flush_locked(force=True)
+        return result
 
     def continue_watching(self, limit: int = 20,
                           user: str | None = None) -> list[dict]:

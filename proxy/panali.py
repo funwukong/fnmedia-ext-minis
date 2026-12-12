@@ -406,6 +406,10 @@ def _share_list(cli: httpx.Client, share_id: str, share_token: str,
 
 _VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".flv",
               ".wmv", ".rmvb", ".rm", ".mpg", ".mpeg", ".m4v", ".webm", ".3gp")
+# _collect_videos 分页上限（P1-D1）：异常服务端一直返回 next_marker 时，
+# 转存请求不再长期占住工作线程。与 pan/panuc 的 _CLEANUP_MAX_PAGES 同值。
+_COLLECT_MAX_PAGES = 50
+_COLLECT_MAX_VIDEOS = 500
 
 
 def _collect_videos(cli: httpx.Client, share_id: str, share_token: str,
@@ -416,7 +420,11 @@ def _collect_videos(cli: httpx.Client, share_id: str, share_token: str,
     if depth > 3:
         return vids, title
     marker = ""
+    pages = 0
     while True:
+        pages += 1
+        if pages > _COLLECT_MAX_PAGES:
+            raise PanError("分享文件分页超限（>50 页），服务端异常")
         body = {"share_id": share_id, "parent_file_id": parent,
                 "limit": 200, "order_by": "name", "order_direction": "ASC"}
         if marker:
@@ -440,6 +448,9 @@ def _collect_videos(cli: httpx.Client, share_id: str, share_token: str,
             elif nm.lower().endswith(_VIDEO_EXT) and e.get("category") in \
                     ("video", None, ""):
                 vids.append(e)
+        if len(vids) >= _COLLECT_MAX_VIDEOS:
+            _log.warning("_collect_videos video cap reached: share=%s", share_id)
+            break
         marker = j.get("next_marker") or ""
         if not marker:
             break

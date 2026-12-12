@@ -32,23 +32,10 @@ _REGISTER = os.path.join(_ASSET, "register.mjs")
 _SUB_DIR = os.path.join(_ASSET, "sub")
 _SUB_REG = os.path.join(_SUB_DIR, "remote_sites.json")
 
-# Node 解释器：优先本机 v24，其次 PATH
-_NODE_CANDIDATES = (
-    "/var/apps/nodejs_v24/target/bin/node",
-    "/usr/local/bin/node",
-    "node",
-)
-
-
 def _node() -> str:
-    for c in _NODE_CANDIDATES:
-        try:
-            subprocess.run([c, "--version"], capture_output=True, timeout=8)
-            return c
-        except Exception:
-            _log.debug("_node failed", exc_info=True)
-            continue
-    return "node"
+    # Node 探测集中在 node_runtime（应用中心多版本/补装落点/PATH，带缓存）
+    import node_runtime
+    return node_runtime.find_node() or "node"
 
 
 # drpy 引擎选择（进程级切换，改开关需重启 sidecar）：
@@ -66,7 +53,23 @@ def _engine_files(engine: str) -> list[str]:
         "drpy-core-lite.min.js")]
 
 
+_AVAILABLE_CACHE: tuple[float, bool] = (0.0, False)
+
+
 def available() -> bool:
+    # 60s 缓存：管理页状态每次刷新都同步跑 node --version（最长 8s）
+    # 会卡事件循环；Node 装/卸后最多 60s 内反映。
+    global _AVAILABLE_CACHE
+    import time as _time
+    now = _time.monotonic()
+    if now - _AVAILABLE_CACHE[0] < 60.0:
+        return _AVAILABLE_CACHE[1]
+    ok = _available_uncached()
+    _AVAILABLE_CACHE = (now, ok)
+    return ok
+
+
+def _available_uncached() -> bool:
     if not bool(getattr(features, "DRPY", False)):
         return False
     if not (os.path.exists(_SIDECAR) and os.path.exists(_REGISTER)):
@@ -81,8 +84,18 @@ def available() -> bool:
         return False
 
 
+class SidecarBusy(RuntimeError):
+    """入队等待超过截止时间：快速失败，不再无限排队拖死调用方。"""
+
+
 class Sidecar:
-    """常驻 Node sidecar（单进程，JSONL，内部严格串行）。"""
+    """常驻 Node sidecar（单进程，JSONL，内部严格串行）。
+
+    队列治理：入队带截止时间（拿不到锁直接 SidecarBusy 快速失败），
+    等待/拒绝/耗时有指标（stats()，管理页状态可见）。旧逻辑锁外等待
+    无上限，外层 wait_for 超时只取消等待方，僵尸线程继续占锁，
+    一个慢插件拖死全部 drpy/idj 搜索详情播放。
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -90,6 +103,24 @@ class Sidecar:
         self._seq = 0
         self._engine = None
         self._stderr_tail = None
+        self._stats_lock = threading.Lock()
+        self._waiting = 0
+        self._calls = 0
+        self._busy_rejects = 0
+        self._failures = 0
+        self._max_wait_ms = 0
+        self._last_wait_ms = 0
+        self._deprivileged = False
+
+    def stats(self) -> dict:
+        with self._stats_lock:
+            return {"waiting": self._waiting, "calls": self._calls,
+                    "busy_rejects": self._busy_rejects,
+                    "failures": self._failures,
+                    "max_wait_ms": self._max_wait_ms,
+                    "last_wait_ms": self._last_wait_ms,
+                    "running": bool(self._proc and self._proc.poll() is None),
+                    "deprivileged": self._deprivileged}
 
     def _start(self):
         engine = drpy_engine()
@@ -105,16 +136,84 @@ class Sidecar:
             # Node writes UTF-8, but Windows pipes default to the ANSI codepage.
             env["PYTHONUTF8"] = "1"
             env["NODEIOENCODING"] = "utf8"
-        self._proc = subprocess.Popen(
-            cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
-            encoding="utf-8", errors="replace")
+        # 降权：第三方插件在 sidecar 内执行，root 运行等于导入订阅即
+        # 授予 root 代码执行。root 启动时降到 nobody，只把插件状态目录
+        # 交给它写；拉起失败回退 root 并告警（FNMEDIA_SIDECAR_ROOT=1
+        # 可强制 root，排障用）。
+        spawn_kw: dict = {}
+        self._deprivileged = False
+        if (sys.platform != "win32" and os.geteuid() == 0
+                and os.environ.get("FNMEDIA_SIDECAR_ROOT") != "1"):
+            try:
+                for d in (os.path.join(_ASSET, "idj", "state"),
+                          os.path.join(os.path.dirname(os.path.dirname(
+                              os.path.abspath(__file__))), "state", "idj")):
+                    os.makedirs(d, exist_ok=True)
+                    os.chown(d, 65534, 65534)
+                    for root_d, _dirs, files in os.walk(d):
+                        os.chown(root_d, 65534, 65534)
+                        for fn in files:
+                            try:
+                                os.chown(os.path.join(root_d, fn), 65534, 65534)
+                            except OSError:
+                                pass
+                env["HOME"] = "/tmp"
+                env["TMPDIR"] = "/tmp"
+                spawn_kw = {"user": 65534, "group": 65534}
+                self._deprivileged = True
+            except OSError:
+                _log.warning("sidecar deprivilege prepare failed, run as root",
+                             exc_info=True)
+                spawn_kw = {}
+        try:
+            self._proc = subprocess.Popen(
+                cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
+                encoding="utf-8", errors="replace", **spawn_kw)
+        except OSError:
+            if not spawn_kw:
+                raise
+            _log.warning("sidecar deprivileged spawn failed, fallback root",
+                         exc_info=True)
+            self._deprivileged = False
+            self._proc = subprocess.Popen(
+                cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
+                encoding="utf-8", errors="replace")
         self._engine = engine
         # stderr 不再 DEVNULL：排空线程只留最后 20 行，崩溃时可查，写满也不阻塞。
         self._stderr_tail = sidecar_io.StderrTail(self._proc.stderr).start()
 
-    def call(self, payload: dict, timeout: float = 90.0):
-        with self._lock:
+    def call(self, payload: dict, timeout: float = 90.0,
+             queue_timeout: float | None = None):
+        # 入队截止：默认取调用超时一半、夹在 [2, 15] 秒——排队太久的
+        # 请求结果对调用方已无意义（外层多半已超时），快速失败腾位置。
+        if queue_timeout is None:
+            queue_timeout = max(2.0, min(15.0, timeout * 0.5))
+        import time as _time
+        wait_started = _time.monotonic()
+        with self._stats_lock:
+            self._waiting += 1
+        acquired = self._lock.acquire(timeout=queue_timeout)
+        waited_ms = int((_time.monotonic() - wait_started) * 1000)
+        with self._stats_lock:
+            self._waiting -= 1
+            self._last_wait_ms = waited_ms
+            self._max_wait_ms = max(self._max_wait_ms, waited_ms)
+            if acquired:
+                self._calls += 1
+            else:
+                self._busy_rejects += 1
+        if not acquired:
+            raise SidecarBusy(
+                f"sidecar 队列繁忙（等 {queue_timeout:.0f}s 未轮到）")
+        try:
+            return self._call_locked(payload, timeout)
+        finally:
+            self._lock.release()
+
+    def _call_locked(self, payload: dict, timeout: float):
+        if True:
             self._start()
             self._seq += 1
             cid = str(self._seq)
@@ -131,8 +230,19 @@ class Sidecar:
                         "drpy sidecar 无响应（已退出，exit=%s%s)" % (
                             rc, f"，stderr: {tail}" if tail else ""))
                 resp = json.loads(line)
-            except Exception:
+            except Exception as exc:
+                with self._stats_lock:
+                    self._failures += 1
+                # 超时/崩溃会杀掉整个 sidecar 并连累排队者，属降级事件：
+                # 采样 warning（默认 INFO 可见），明细仍留 debug。
                 _log.debug("call failed", exc_info=True)
+                try:
+                    from fnlog import warn_sampled
+                    warn_sampled(_log, "sidecar_call_failed",
+                                 "sidecar 调用失败并重启进程: %s: %s",
+                                 type(exc).__name__, exc)
+                except Exception:
+                    _log.debug("warn_sampled failed", exc_info=True)
                 self.stop()
                 raise
             if "error" in resp:
@@ -148,8 +258,18 @@ class Sidecar:
 
 _sidecar = Sidecar()
 
+# sidecar 调用超时按方法分级（P1-D8）：全局串行锁下，一个 90s 卡死爬虫会
+# 阻塞全部 drpy/idj 请求；列表类操作 45s、播放解析 60s、其余默认 60s。
+_METHOD_TIMEOUTS = {
+    "home": 45.0, "homeVod": 45.0, "category": 45.0,
+    "detail": 45.0, "search": 45.0, "play": 60.0,
+}
+_DEFAULT_CALL_TIMEOUT = 60.0
+
 
 def _call(site: dict, method: str, args: list | None = None):
+    _timeout = _METHOD_TIMEOUTS.get(method, _DEFAULT_CALL_TIMEOUT)
+    # 部署了独立 spider-runner 容器时（FNM_RUNNER_URL）走统一 HTTP 服务；
     # 部署了独立 spider-runner 容器时（FNM_RUNNER_URL）走统一 HTTP 服务；
     # 否则用进程内 Node sidecar。
     # 回退只针对传输层异常（httpx.*Error / RunnerTransportError）：
@@ -170,7 +290,7 @@ def _call(site: dict, method: str, args: list | None = None):
         "site": site,
         "method": method,
         "args": args or [],
-    })
+    }, timeout=_timeout)
 
 
 # —— 高层接口（阻塞；调用方 asyncio.to_thread）——
@@ -371,3 +491,8 @@ def parse_episodes(detail: dict) -> list[dict]:
 
 def shutdown():
     _sidecar.stop()
+
+
+def sidecar_stats() -> dict:
+    """sidecar 队列指标（管理页状态用）。"""
+    return _sidecar.stats()

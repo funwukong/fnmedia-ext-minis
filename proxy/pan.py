@@ -441,12 +441,15 @@ def _make_pan_helpers(mod):
     def _auth_cookie(c: httpx.Client) -> str:
         return getattr(c, "_pan_auth", "") or ""
 
-    def _api(c: httpx.Client, method: str, url: str, _retry: int = 8, **kw) -> dict:
+    def _api(c: httpx.Client, method: str, url: str, _retry: int = 3, **kw) -> dict:
         # 夸克在“访问带码分享”后会对 drive-pc 域返回短时风控（401/非JSON密文），
         # 间歇性、秒级~十几秒自行恢复。策略：指数退避 + 每次重建全新 client
         # （断开可能被标记的 keep-alive 连接）。
+        # 重试收敛（P1-D2）：默认 8 次 × 20s + 退避 ≈ 160s+，且是同步
+        # time.sleep；现收敛到 3 次、总预算 30 秒封顶，只对风控码重试。
         last = ""
         cur = c
+        _start = time.monotonic()
         for attempt in range(_retry):
             r = cur.request(method, url, **kw)
             bad_json = False
@@ -461,6 +464,8 @@ def _make_pan_helpers(mod):
                         (j.get("code") in (32003, 32005, 41001)
                          or j.get("status") in (401, 429)))
             if (risky or biz_risk) and attempt < _retry - 1:
+                if time.monotonic() - _start > 30.0:
+                    raise mod.PanError("夸克接口重试总预算 30 秒已用完")
                 last = f"夸克风控（HTTP {r.status_code}）"
                 auth = _auth_cookie(c)
                 if cur is not c:

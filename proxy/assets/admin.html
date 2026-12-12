@@ -169,6 +169,8 @@ h2.page-title{margin:0;font-size:clamp(24px,3vw,34px);line-height:1.25;letter-sp
 .page-desc{color:var(--muted);font-size:14px;margin:7px 0 0}
 .card{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   padding:clamp(14px,2.2vw,22px);margin-bottom:14px;box-shadow:var(--shadow)}
+.card.dirty{outline:2px solid var(--accent)}
+.card.dirty button.primary::after{content:" ●"}
 .card-title{font-weight:700;font-size:16px;margin-bottom:5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .card-sub{color:var(--muted);font-size:13px;margin:0 0 12px}
 .hint{color:var(--muted);font-size:13px;margin:6px 0}
@@ -393,9 +395,24 @@ html[data-layout=compact] .src-wrap td,.src-wrap td{padding:4px 7px;font-size:12
 /* ---- 质量分数标签显示开关 ---- */
 html[data-hide-score] .qbadge{font-size:10px}
 </style>
-</style>
 </head>
 <body>
+<div class="card" id="adminLoginWrap" style="display:none;margin:16px">
+  <div class="card-title">🔑 管理登录</div>
+  <p class="card-sub">写操作（改配置、删源、清缓存、更新等）须先登录。首次登录：点“生成令牌”取令牌，复制后粘贴登录（登录成功后该入口即关闭）；之后取令牌请登录后在下方“管理令牌”卡片点“显示 / 复制当前令牌”。只读浏览不需要登录。</p>
+  <div class="stack sm">
+    <div class="row"><input type="password" id="adminLoginToken" placeholder="粘贴管理令牌" style="flex:1" autocomplete="off"/>
+      <button class="small" onclick="adminLogin()">登录</button>
+      <button class="small" onclick="hideAdminLogin()">仅查看</button></div>
+    <div class="btn-row"><button class="small" onclick="setupAdminToken()">生成令牌（首次登录用）</button></div>
+    <div id="adminSetupWrap" style="display:none">
+      <div style="color:var(--warn);font-weight:600">令牌（请立即复制保存并登录，登录成功后该入口即关闭）：</div>
+      <div class="row"><input type="text" id="adminSetupToken" readonly style="flex:1" onclick="this.select()"/>
+        <button class="small" onclick="copySetupToken()">复制</button></div>
+    </div>
+    <div id="adminLoginMsg" class="hint"></div>
+  </div>
+</div>
 <a class="skip-link" href="#mainContent">跳到主内容</a>
 <div class="layout">
   <aside class="sidebar">
@@ -406,7 +423,6 @@ html[data-hide-score] .qbadge{font-size:10px}
     <nav class="nav" id="nav" aria-label="管理台页面">
       <button type="button" class="nav-item active" data-page="overview" aria-controls="page-overview" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span>概览</button>
       <button type="button" class="nav-item" data-page="library" aria-controls="page-library"><span class="nav-icon" aria-hidden="true">▤</span>虚拟媒体库</button>
-      <button type="button" class="nav-item" data-page="quality" aria-controls="page-quality"><span class="nav-icon" aria-hidden="true">≋</span>片源质量</button>
       <button type="button" class="nav-item" data-page="sources" aria-controls="page-sources"><span class="nav-icon" aria-hidden="true">◎</span>资源站</button>
       <button type="button" class="nav-item" data-page="importsub" aria-controls="page-importsub"><span class="nav-icon" aria-hidden="true">⇩</span>导入订阅</button>
       <!-- >>> PRIVATE:SCANLOGIN -->
@@ -477,11 +493,6 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div class="lib-grid" id="ovLibs"><div class="muted sm">加载中…</div></div>
       </div>
 
-<div class="card">
-        <div class="card-title">虚拟媒体库</div>
-        <p class="card-sub">两个方向：① 各类目热门资源（豆瓣真实榜单，点击搜源播放）；② 海量片库（资源站分类深翻）。</p>
-        <div class="lib-grid" id="ovLibs"><div class="muted sm">加载中…</div></div>
-      </div>
 
       <div class="card">
         <div class="card-title">本设备识别 <span class="badge" id="ovClientKind">-</span></div>
@@ -573,7 +584,7 @@ html[data-hide-score] .qbadge{font-size:10px}
 
       <div class="card">
         <div class="card-title">③ 其他注入库</div>
-        <p class="card-sub">独立源库 / 小雅 / 红果短剧。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
+        <p class="card-sub">独立源库 / 小雅 / 红果剧场。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
         <div class="lib-grid" id="otherLibs"></div>
       </div>
 
@@ -638,39 +649,32 @@ html[data-hide-score] .qbadge{font-size:10px}
           <span>在飞牛影视媒体库显示 T4 选片</span>
         </label>
       </div>
+
+      <div class="card">
+        <div class="card-title">🍅 红果剧场</div>
+        <p class="card-sub">红果短剧独立虚拟库，只分流红果数据，不与其它源聚合。引擎已内嵌（免 Docker、免另行部署），打开开关自动拉起并建库；需 NAS 已安装 Node.js v24 应用。默认关闭：不拉起引擎、不抓取、不显示。</p>
+        <label class="switch-row">
+          <input type="checkbox" id="hgdjEnabled" onchange="saveHgdjCfg()"/>
+          <span>启用红果剧场
+            <span class="sub">首次打开需等建库（约 1 分钟），之后在媒体库列表出现「红果剧场」</span></span>
+        </label>
+        <label class="field" style="max-width:280px">
+          <span>解密缓存上限（MB，0=不限）</span>
+          <input type="number" id="hgdjCacheMb" min="0" max="102400" step="128"/>
+        </label>
+        <div class="btn-row">
+          <button class="primary small" onclick="saveHgdjCache()">保存缓存上限</button>
+          <button class="small" onclick="diagnoseHgdj()">环境检测</button>
+          <button class="small" id="hgdjInstallNode" style="display:none" onclick="installHgdjNode()">一键补装 Node</button>
+          <button class="small" onclick="refreshHgdjLib()">重新建库</button>
+        </div>
+        <div class="hint" id="hgdjStatus"></div>
+        <div id="hgdjDiag" style="margin-top:8px"></div>
+      </div>
     </section>
 
     <!-- ============ 片源质量 ============ -->
 
-    <section class="page" id="page-quality" aria-labelledby="title-quality">
-      <header class="page-head">
-  <h2 class="page-title" id="title-quality" tabindex="-1">片源质量优先级</h2>
-        <p class="page-desc">热门资源点击搜源时，按「源质量权重 → 可播直链数」排序，优先选择高质量源。</p>
-      </header>
-      <div class="card">
-        <label class="switch-row">
-          <input type="checkbox" id="preferQ" checked/>
-          <span>热门资源优先高质量源
-            <span class="sub">关闭后只按可播直链总数选择来源</span></span>
-        </label>
-        <div class="btn-row">
-          <button class="primary small" onclick="savePreferQ()">保存</button>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-title">各源质量权重 <span class="badge" id="prioCount"></span>
-          <button class="small" style="margin-left:auto" onclick="resetPriority()">恢复默认权重</button>
-        </div>
-        <p class="card-sub">数值越大越优先（-100–100，留空/0 用内省默认）。修改后点底部「保存权重」。</p>
-        <div class="table-scroll" tabindex="0" role="region" aria-label="片源质量优先级列表">
-        <table>
-          <thead><tr><th>资源站</th><th style="width:120px">质量权重</th><th>相对优先级</th></tr></thead>
-          <tbody id="prioRows"><tr><td colspan="3" class="muted">加载中…</td></tr></tbody>
-        </table>
-        </div>
-        <div class="btn-row"><button class="primary small" onclick="savePriority()">保存权重</button></div>
-      </div>
-    </section>
 
     <!-- ============ 资源站 ============ -->
     <section class="page" id="page-sources" aria-labelledby="title-sources">
@@ -726,6 +730,31 @@ html[data-hide-score] .qbadge{font-size:10px}
           删除内置源仅隐藏，可恢复。批量导入 TVBox 订阅请用左侧「导入订阅」。</div>
         <div id="cmsHealthResult" class="muted sm" style="margin-top:8px"></div>
         <div id="srcProbeProgress" class="hint" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">片源质量优先级</div>
+        <label class="switch-row">
+          <input type="checkbox" id="preferQ" checked/>
+          <span>热门资源优先高质量源
+            <span class="sub">关闭后只按可播直链总数选择来源</span></span>
+        </label>
+        <div class="btn-row">
+          <button class="primary small" onclick="savePreferQ()">保存</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">各源质量权重 <span class="badge" id="prioCount"></span>
+          <button class="small" style="margin-left:auto" onclick="resetPriority()">恢复默认权重</button>
+        </div>
+        <p class="card-sub">数值越大越优先（-100–100，留空/0 用内省默认）。修改后点底部「保存权重」。</p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="片源质量优先级列表">
+        <table>
+          <thead><tr><th>资源站</th><th style="width:120px">质量权重</th><th>相对优先级</th></tr></thead>
+          <tbody id="prioRows"><tr><td colspan="3" class="muted">加载中…</td></tr></tbody>
+        </table>
+        </div>
+        <div class="btn-row"><button class="primary small" onclick="savePriority()">保存权重</button></div>
       </div>
 
       <!-- 资源站取源代理（移植上游 v0.2.46/55；后端 /v/api/ext/source-proxy 已在） -->
@@ -791,23 +820,6 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div id="subProxyMsg" class="muted sm" style="margin-top:6px"></div>
       </div>
       <div class="card">
-        <div class="card-title">🛡 播放去广告（m3u8 流层）
-          <label style="float:right;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400;cursor:pointer">
-            <input type="checkbox" id="adfEnable" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilter(this.checked)"/> 启用去广告</label></div>
-        <p class="card-sub">播放时实时检测当前线路并去除广告，兼容 TVBox / OK影视 Pro：<strong>① 动态检测</strong>——按分片间断边界、切片时长模式、CDN 切换、片头/片中位置实时识别广告段（无需订阅自带规则）；<strong>② 订阅 rules</strong>——导入订阅时自动收录其去广告正则，按线路域名精准剥除；<strong>③ 选集过滤</strong>——剔除“关注公众号/加微信/下载APP”假选集。识别不确定或可能误伤时自动保留，不影响播放。</p>
-        <div style="margin:6px 0">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-            <input type="checkbox" id="adfDynamic" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilterDynamic(this.checked)"/>
-            播放时动态检测（识别订阅未提供规则的广告段）</label>
-        </div>
-        <div style="margin:6px 0">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-            <input type="checkbox" id="adfSps" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilterSps(this.checked)"/>
-            SPS 指纹检测（按视频 SPS 编码参数识别广告段；关闭则跳过该层检测）</label>
-        </div>
-        <div id="adfStatus" class="muted sm" style="margin-top:6px">正在加载去广告规则…</div>
-      </div>
-      <div class="card">
         <div class="card-title">TVBox / T4 订阅</div>
         <p class="card-sub">自动识别并分类：标准苹果CMS影视站（type 0/1）
           <!-- >>> PRIVATE:DRPY -->
@@ -832,7 +844,7 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- >>> PRIVATE:DRPY -->
       <div class="card" style="margin-top:14px">
         <div class="card-title">已导入的远程 JS 爬虫（DRPY）</div>
-        <p class="card-sub">规则脚本来自订阅 URL，由本地 Node 运行时执行；脚本下载失败可重试。</p>
+        <p class="card-sub">规则脚本来自订阅 URL，由本地 Node 运行时执行（已降权到 nobody 运行）；脚本下载失败可重试。<strong>只导入可信来源</strong>：第三方脚本等同在本机运行其代码。</p>
         <div id="drpyMgmt"><div class="muted sm">导入后自动显示。</div></div>
       </div>
       <!-- <<< PRIVATE:DRPY -->
@@ -854,8 +866,38 @@ html[data-hide-score] .qbadge{font-size:10px}
           <button class="primary small" onclick="importIdjSubscription('text')">解析并导入</button>
           <button class="small" onclick="loadIdjPlugins()">刷新列表</button>
         </div>
+        <div class="row" style="margin-top:8px">
+          <input type="file" id="idjFiles" accept=".json,.idjplugin,.txt,application/json" multiple style="flex:2"/>
+          <button class="primary small" onclick="importIdjFiles()">上传文件导入</button>
+        </div>
+        <p class="card-sub" style="margin-top:4px">可多选：订阅 JSON 或 .idjplugin 整包文件（单个不超过 8MB），逐个导入。订阅 JSON 里若是相对路径 manifest，上传方式无法解析，请改用 URL 导入。</p>
         <div id="idjImportMsg" class="muted sm" style="margin-top:6px"></div>
+        <div class="card-title" style="margin-top:14px">已保存的订阅源</div>
+        <p class="card-sub">按 URL 导入成功后自动保存；插件升版会替换旧版，不再新旧并存。</p>
+        <div id="idjSubs"><div class="muted sm">尚无已保存的订阅源。</div></div>
+        <div class="btn-row" style="margin-top:6px">
+          <button class="small" onclick="idjUpdateSubs('')">一键更新全部订阅</button>
+        </div>
         <div class="card-title" style="margin-top:14px">已安装插件</div>
+        <div class="row" style="flex-wrap:wrap;gap:6px">
+          <select id="idjFilter" onchange="renderIdjPlugins()" style="flex:1;min-width:110px">
+            <option value="all">全部插件</option>
+            <option value="adult">成人</option>
+            <option value="nonadult">非成人</option>
+            <option value="enabled">已启用</option>
+            <option value="disabled">已停用</option>
+            <option value="unhealthy">不健康</option>
+            <option value="standalone">独立库</option>
+          </select>
+          <button class="small" onclick="idjBulkToggle(true)">筛选内全部启用</button>
+          <button class="small" onclick="idjBulkToggle(false)">筛选内全部停用</button>
+        </div>
+        <div class="btn-row" style="margin-top:6px;flex-wrap:wrap">
+          <button class="small" onclick="idjHealthProbe()">健康探测</button>
+          <button class="small" onclick="idjDisableUnhealthy()">停用不健康插件</button>
+          <button class="small" onclick="idjDedupe()">清理重复插件</button>
+          <button class="small" id="idjClearStandaloneBtn" onclick="idjClearStandalone()">一键取消全部独立库</button>
+        </div>
         <div id="idjMgmt"><div class="muted sm">导入后自动显示；可在下方启用/停用或删除。</div></div>
       </div>
       <!-- <<< PRIVATE:IDJ -->
@@ -880,15 +922,6 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div class="hint" id="panScanMsg">未加载</div>
         <iframe id="panScanFrame" title="第三方网盘登录" data-src="/v/api/ext/pan/page"
           style="display:none;width:100%;height:640px;border:1px solid var(--line);border-radius:12px;margin-top:10px"></iframe>
-      </div>
-
-      <div class="card">
-        <div class="card-title">一键重置</div>
-        <p class="card-sub">清空所有设置与已导入的资源站列表，回到初始状态。重置后可在「资源站」里用「恢复内置」找回内置源。</p>
-        <div class="btn-row">
-          <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
-        </div>
-        <div class="hint" id="resetMsg"></div>
       </div>
 
       <div class="card">
@@ -974,7 +1007,7 @@ html[data-hide-score] .qbadge{font-size:10px}
     <!-- ============ 搜索 ============ -->
     <section class="page" id="page-search" aria-labelledby="title-search">
       <header class="page-head">
-  <h2 class="page-title" id="title-search" tabindex="-1">搜索设置</h2>
+  <h2 class="page-title" id="title-search" tabindex="-1">搜索与播放</h2>
       </header>
       <div class="card">
         <label class="switch-row"><input type="checkbox" id="onlineFirst"/>
@@ -1049,6 +1082,24 @@ html[data-hide-score] .qbadge{font-size:10px}
       </div>
 
       <div class="card">
+        <div class="card-title">🛡 播放去广告（m3u8 流层）
+          <label style="float:right;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400;cursor:pointer">
+            <input type="checkbox" id="adfEnable" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilter(this.checked)"/> 启用去广告</label></div>
+        <p class="card-sub">播放时实时检测当前线路并去除广告，兼容 TVBox / OK影视 Pro：<strong>① 动态检测</strong>——按分片间断边界、切片时长模式、CDN 切换、片头/片中位置实时识别广告段（无需订阅自带规则）；<strong>② 订阅 rules</strong>——导入订阅时自动收录其去广告正则，按线路域名精准剥除；<strong>③ 选集过滤</strong>——剔除“关注公众号/加微信/下载APP”假选集。识别不确定或可能误伤时自动保留，不影响播放。</p>
+        <div style="margin:6px 0">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+            <input type="checkbox" id="adfDynamic" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilterDynamic(this.checked)"/>
+            播放时动态检测（识别订阅未提供规则的广告段）</label>
+        </div>
+        <div style="margin:6px 0">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+            <input type="checkbox" id="adfSps" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilterSps(this.checked)"/>
+            SPS 指纹检测（按视频 SPS 编码参数识别广告段；关闭则跳过该层检测）</label>
+        </div>
+        <div id="adfStatus" class="muted sm" style="margin-top:6px">正在加载去广告规则…</div>
+      </div>
+
+      <div class="card">
         <div class="card-title">已缓存在线条目 <span class="badge" id="cacheN"></span></div>
         <div class="row"><input type="text" id="kw" placeholder="按标题过滤（在飞牛搜索过的会出现在这里）" style="flex:1"/>
           <button class="small" onclick="loadOnline()">刷新</button></div>
@@ -1066,11 +1117,12 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- 内存缓存预算（v1.2.6）：档位 + 实时占用 -->
       <div class="card">
         <div class="card-title">🧠 内存缓存
-          <span class="hint" style="font-weight:400">小内存 NAS 切「低内存」档即可；改档立即生效，无需重启</span>
+          <span class="hint" style="font-weight:400">默认自动档：总内存 ≤1.5GB 用低内存预算；改档立即生效，无需重启</span>
         </div>
         <div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap">
           <label class="field" style="max-width:220px"><span>预算档位</span>
             <select id="cacheBudgetProfile" onchange="saveCacheBudget()">
+              <option value="auto">自动（按总内存选档）</option>
               <option value="standard">标准（128/64/64/64 MB）</option>
               <option value="low">低内存（32/16/16/16 MB）</option>
               <option value="custom">自定义</option>
@@ -1120,6 +1172,30 @@ html[data-hide-score] .qbadge{font-size:10px}
           <button class="small danger" onclick="clearCaches(['search','charts','catalog'])">手动清理运行缓存</button>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-title">高级设置</div>
+        <p class="card-sub">平时不用动；改动即时保存生效。</p>
+        <label class="switch-row"><input type="checkbox" id="advFollow" onchange="saveAdv('follow_enabled',this.checked)"/>
+          <span>追剧提醒<span class="sub">收藏的剧集数变多时提醒</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="advHealth" onchange="saveAdv('source_health_enabled',this.checked)"/>
+          <span>源健康自动降级<span class="sub">连续失败的源在冷却窗内被搜索跳过</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="advHeal" onchange="saveAdv('domain_heal_enabled',this.checked)"/>
+          <span>域名自愈<span class="sub">主域名失效时按备用域名自动切换</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="advMeta" onchange="saveAdv('metadata_enabled',this.checked)"/>
+          <span>元数据补全<span class="sub">详情缺年份/地区/简介/海报时用同名条目补齐</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="advRelated" onchange="saveAdv('related_enabled',this.checked)"/>
+          <span>关联作品<span class="sub">详情页下方挂同系列/同分类推荐</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="advTmdb" onchange="saveAdv('tmdb_enabled',this.checked)"/>
+          <span>TMDB 元数据补全<span class="sub">需另配 TMDB_API_KEY 环境变量；不参与搜索与首屏</span></span></label>
+        <div class="row">
+          <label class="field" style="max-width:200px"><span>TMDB 语言</span>
+            <input type="text" id="advTmdbLang" placeholder="zh-CN"/></label>
+          <label class="field" style="max-width:160px"><span>TMDB 超时（秒）</span>
+            <input type="number" id="advTmdbTimeout" min="1" max="30"/></label>
+          <button class="primary small" onclick="saveAdvTmdb()">保存 TMDB</button>
+        </div>
+      </div>
     </section>
 
     <!-- ============ 关于 ============ -->
@@ -1149,6 +1225,15 @@ html[data-hide-score] .qbadge{font-size:10px}
         </div>
         <div id="configRestorePreview" class="hint" style="white-space:pre-wrap;margin-top:8px"></div>
         <button id="configRestoreApply" class="small danger" style="display:none;margin-top:8px" onclick="applyConfigRestore()">确认恢复预览中的配置</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">一键重置</div>
+        <p class="card-sub">清空所有设置与已导入的资源站列表，回到初始状态。重置前会自动先下载一份脱敏配置备份；重置后可在「资源站」里用「恢复内置」找回内置源，备份文件可在上方「配置备份与恢复」导回。</p>
+        <div class="btn-row">
+          <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
+        </div>
+        <div class="hint" id="resetMsg"></div>
       </div>
 
       <div class="card" id="updCard">
@@ -1183,6 +1268,12 @@ html[data-hide-score] .qbadge{font-size:10px}
           <div id="tokAge" class="muted">读取中…</div>
           <div id="tokGrace" class="muted"></div>
           <div id="tokLimit" class="muted"></div>
+          <div class="btn-row"><button class="small" id="tokRevealBtn" onclick="revealAdminToken()">显示 / 复制当前令牌</button></div>
+          <div id="tokCurWrap" style="display:none">
+            <div style="color:var(--warn);font-weight:600">当前令牌（仅登录后可见，请勿转发给他人）：</div>
+            <div class="row"><input type="text" id="tokCur" readonly style="flex:1" onclick="this.select()"/>
+              <button class="small" onclick="copyCurToken()">复制</button></div>
+          </div>
           <div id="tokNewWrap" style="display:none">
             <div style="color:var(--warn);font-weight:600">新令牌（只显示一次，请立即复制保存）：</div>
             <div class="row"><input type="text" id="tokNew" readonly style="flex:1" onclick="this.select()"/>
@@ -1191,7 +1282,8 @@ html[data-hide-score] .qbadge{font-size:10px}
           <div class="row"><input type="password" id="tokTest" placeholder="粘贴令牌，验证是否有效" style="flex:1" autocomplete="off"/>
             <button class="small" onclick="testAdminToken()">验证令牌</button></div>
           <div id="tokTestMsg" class="hint"></div>
-          <div class="btn-row"><button class="small danger" onclick="rotateAdminToken()">重新生成令牌</button></div>
+          <div class="btn-row"><button class="small danger" onclick="rotateAdminToken()">重新生成令牌</button>
+            <button class="small" onclick="adminLogout()">退出登录（清除本机保存的令牌）</button></div>
         </div>
       </div>
 
@@ -1213,9 +1305,9 @@ html[data-hide-score] .qbadge{font-size:10px}
 <nav class="bottom-nav" id="bottomNav" aria-label="快捷导航">
   <button type="button" class="nav-item active" data-page="overview" aria-controls="page-overview" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span>概览</button>
   <button type="button" class="nav-item" data-page="library" aria-controls="page-library"><span class="nav-icon" aria-hidden="true">▤</span>媒体库</button>
-  <button type="button" class="nav-item" data-page="quality" aria-controls="page-quality"><span class="nav-icon" aria-hidden="true">≋</span>质量</button>
   <button type="button" class="nav-item" data-page="sources" aria-controls="page-sources"><span class="nav-icon" aria-hidden="true">◎</span>资源站</button>
-  <button type="button" class="nav-item" data-page="search" aria-controls="page-search"><span class="nav-icon" aria-hidden="true">⌕</span>搜索</button>
+  <button type="button" class="nav-item" data-page="importsub" aria-controls="page-importsub"><span class="nav-icon" aria-hidden="true">⇩</span>导入</button>
+  <button type="button" class="nav-item" data-page="scanlogin" aria-controls="page-scanlogin"><span class="nav-icon" aria-hidden="true">☁</span>网盘</button>
 </nav>
 
 <dialog id="themeDialog" class="theme-dialog" aria-labelledby="themeTitle" aria-describedby="themeHelp">
@@ -1291,8 +1383,14 @@ async function jget(p,timeoutMs){const ctrl=new AbortController();
   const t=setTimeout(()=>ctrl.abort(),timeoutMs||15000);
   try{const r=await fetch(p,{signal:ctrl.signal});if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
   finally{clearTimeout(t);}}
-async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify(b||{})});return r.json();}
+/* ---------- 管理令牌（P0-2：写接口须带令牌，见后端 _require_admin_write） ---------- */
+function adminToken(){try{return window.localStorage.getItem("fnmedia_admin_token")||"";}catch(e){return "";}}
+function setAdminToken(v){try{if(v)window.localStorage.setItem("fnmedia_admin_token",v);else window.localStorage.removeItem("fnmedia_admin_token");}catch(e){}}
+function showAdminLogin(msg){const w=$("adminLoginWrap");if(w)w.style.display="";const m=$("adminLoginMsg");if(m&&msg)m.textContent=msg;const inp=$("adminLoginToken");if(inp)inp.focus();}
+function hideAdminLogin(){const w=$("adminLoginWrap");if(w)w.style.display="none";}
+document.addEventListener("DOMContentLoaded",()=>{if(!adminToken())showAdminLogin("首次使用请先登录：令牌在 NAS 的 state/config.json（admin_token 字段）或服务日志首次生成的那一行。");});
+async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-admin-token":adminToken()},
+  body:JSON.stringify(b||{})});const j=await r.json();if(j&&j.code===401)showAdminLogin(j.msg||"需要管理令牌登录");return j;}
 
 /* ---------- 外观与导航 ---------- */
 const themeDialog = $("themeDialog");
@@ -1386,11 +1484,10 @@ async function switchPage(page){
   if(page==="overview"){renderOverview();startLivePoll();}
   else{stopLivePoll();}
   if(page==="library"){loadLibs().then(renderLibrary);}
-  if(page==="quality")renderQuality();
-  if(page==="search"){try{loadCacheMemory();
+  if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
   loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
-  if(page==="sources"){try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
-  if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{loadAdfilter();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}try{if(typeof loadIdjPlugins==="function")loadIdjPlugins();}catch(e){}}
+  if(page==="sources"){try{renderQuality();}catch(e){}try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
+  if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}try{if(typeof loadIdjPlugins==="function")loadIdjPlugins();}catch(e){}}
   if(page==="about"){loadUpdate(false);try{loadAdminToken();}catch(e){}}
   // >>> PRIVATE:SCANLOGIN
   if(page==="scanlogin"){try{await refreshPanScan();}catch(e){}try{await loadPansouCfg();}catch(e){}}
@@ -1398,6 +1495,9 @@ async function switchPage(page){
 }
 $$("[data-page]").forEach(button=>button.addEventListener("click",()=>{
   const page=button.dataset.page;
+  const dirtyHere=[..._dirtyCards].filter(c=>c.offsetParent!==null);
+  if(dirtyHere.length&&!confirm("本页有未保存的修改（带圆点的卡片），切走将不保存。继续？"))return;
+  dirtyHere.forEach(c=>{_dirtyCards.delete(c);c.classList.remove("dirty");});
   setMenuOpen(false);
   switchPage(page);
   $("title-"+page).focus({preventScroll:true});
@@ -1494,7 +1594,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     btn.disabled=true;btn.textContent="开始更新…";
     try{
       const rr=await fetch("/v/api/ext/update/now",{method:"POST",
-        headers:{"Content-Type":"application/json","x-fnmedia-admin":"1"},
+        headers:{"Content-Type":"application/json","x-fnmedia-admin-token":adminToken()},
         body:JSON.stringify({confirm:true})});
       const r=await rr.json();
       if(r.code!==0){alert(r.msg||"更新启动失败");btn.disabled=false;loadUpdate(true);return;}
@@ -1529,6 +1629,7 @@ function fmtTokAge(sec){
 }
 async function loadAdminToken(){
   const ageEl=$("tokAge");if(!ageEl)return;
+  const rb=$("tokRevealBtn");if(rb)rb.style.display=adminToken()?"":"none";
   try{
     const r=await jget("/v/api/ext/admin/token");const d=r.data||r;
     $("tokMask").textContent=d.masked||"(未配置)";
@@ -1549,8 +1650,9 @@ async function loadAdminToken(){
 async function rotateAdminToken(){
   if(!confirm("将重新生成管理令牌（256 位）。\n\n旧令牌在宽限期（默认 24 小时）内仍可用，之后失效。\n新令牌只在成功后显示一次，请立即复制保存。\n\n确定重新生成？"))return;
   try{
-    const r=await jpost("/v/api/ext/admin/token/rotate",{confirm:true});
+    const r=await jpost("/v/api/ext/admin/token/rotate",{token:adminToken(),confirm:true});
     if(r.code!==0){toast(r.msg||"重新生成失败","fail");return;}
+    if(r.data.new_token)setAdminToken(r.data.new_token);
     const w=$("tokNewWrap");w.style.display="";
     const inp=$("tokNew");inp.value=r.data.new_token||"";inp.select();
     toast("已重新生成，请立即复制保存新令牌");
@@ -1563,16 +1665,56 @@ function copyNewToken(){
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(inp.value).then(()=>toast("已复制"),()=>toast("复制失败，请手动选中复制","fail"));}
   else{document.execCommand("copy");toast("已复制");}
 }
+async function revealAdminToken(){
+  const w=$("tokCurWrap");const inp=$("tokCur");
+  if(w&&w.style.display!=="none"&&inp&&inp.value){inp.select();return;}
+  try{
+    const r=await jpost("/v/api/ext/admin/token/reveal",{});
+    if(r.code!==0){toast(r.msg||"显示失败：请先登录","fail");showAdminLogin(r.msg||"请先登录");return;}
+    if(w)w.style.display="";if(inp){inp.value=(r.data&&r.data.token)||"";inp.select();}
+  }catch(e){toast("显示失败："+e.message,"fail");}
+}
+function copyCurToken(){
+  const inp=$("tokCur");if(!inp||!inp.value)return;
+  inp.select();
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(inp.value).then(()=>toast("已复制"),()=>toast("复制失败，请手动选中复制","fail"));}
+  else{document.execCommand("copy");toast("已复制");}
+}
 async function testAdminToken(){
   const v=($("tokTest").value||"").trim();const m=$("tokTestMsg");
   if(!v){m.textContent="请先粘贴令牌。";return;}
   try{
     const r=await jpost("/v/api/ext/admin/login",{token:v});
-    if(r.code===0){m.textContent="✅ 令牌有效"+(r.data&&r.data.via==="grace"?"（宽限期内旧令牌）":"")+"。";$("tokTest").value="";}
+    if(r.code===0){m.textContent="✅ 令牌有效"+(r.data&&r.data.via==="grace"?"（宽限期内旧令牌）":"")+"，已保存为本次登录令牌。";setAdminToken(v);hideAdminLogin();$("tokTest").value="";}
     else{m.textContent="❌ "+(r.msg||"令牌不正确")
       +(r.data&&r.data.retry_after_seconds?("，请 "+r.data.retry_after_seconds+" 秒后再试"):"");}
     loadAdminToken();
   }catch(e){m.textContent="验证失败："+e.message;}
+}
+async function adminLogin(){
+  const v=($("adminLoginToken").value||"").trim();const m=$("adminLoginMsg");
+  if(!v){m.textContent="请先粘贴令牌。";return;}
+  try{
+    const r=await jpost("/v/api/ext/admin/login",{token:v});
+    if(r.code===0){setAdminToken(v);$("adminLoginToken").value="";hideAdminLogin();toast("登录成功");loadAdminToken();}
+    else{m.textContent="❌ "+(r.msg||"令牌不正确")+(r.data&&r.data.retry_after_seconds?("，请 "+r.data.retry_after_seconds+" 秒后再试"):"");}
+  }catch(e){m.textContent="验证失败："+e.message;}
+}
+function adminLogout(){setAdminToken("");showAdminLogin("已退出登录，写操作须重新登录。");}
+async function setupAdminToken(){
+  const w=$("adminSetupWrap");const inp=$("adminSetupToken");
+  if(w&&w.style.display!=="none"&&inp&&inp.value){inp.select();return;}
+  try{
+    const r=await jpost("/v/api/ext/admin/token/setup",{});
+    if(r.code!==0){toast(r.msg||"生成失败","fail");const m=$("adminLoginMsg");if(m)m.textContent=r.msg||"生成失败";return;}
+    if(w)w.style.display="";if(inp){inp.value=(r.data&&r.data.token)||"";inp.select();}
+  }catch(e){toast("生成失败："+e.message,"fail");}
+}
+function copySetupToken(){
+  const inp=$("adminSetupToken");if(!inp||!inp.value)return;
+  inp.select();
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(inp.value).then(()=>toast("已复制"),()=>toast("复制失败，请手动选中复制","fail"));}
+  else{document.execCommand("copy");toast("已复制");}
 }
 
 /* ---------- 概览 ---------- */
@@ -1892,7 +2034,7 @@ function catKeyOf(title){
   if(/动漫|番/.test(title))return "anime"; if(/综艺/.test(title))return "variety"; return "";
 }
 function libCardHtml(L,ic){
-  const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果短剧"}[L.group]||"";
+  const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果剧场"}[L.group]||"";
   let sub;
   if(L.group==="t4")sub=L.count+" 个源";
   else if(L.group==="hot")sub=L.count+" 条";
@@ -1931,6 +2073,9 @@ function renderLibrary(){
   if($("catEnabled"))$("catEnabled").checked=CFG.catalog_library_enabled!==false;
   if($("welfareEnabled"))$("welfareEnabled").checked=CFG.welfare_library_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
+  if($("hgdjEnabled"))$("hgdjEnabled").checked=CFG.hgdj_enabled===true;
+  if($("hgdjCacheMb"))$("hgdjCacheMb").value=CFG.hgdj_cache_max_mb??2048;
+  renderHgdjStatus();
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
   const c=STATUS.charts&&STATUS.charts.counts||{};
@@ -1940,7 +2085,7 @@ function renderLibrary(){
     $("hotLibs").innerHTML=LIBS.filter(x=>x.group==="hot").map(L=>libCardHtml(L,hotIc[catKeyOf(L.title)]||"🔥")).join("");
     $("catLibs").innerHTML=LIBS.filter(x=>x.group==="catalog").map(L=>libCardHtml(L,"🌐")).join("");
     const other=LIBS.filter(x=>x.group!=="hot"&&x.group!=="catalog");
-    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾",hgdj:"🍅"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅 / 红果库。</div>";
+    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾",hgdj:"🍅"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅 / 红果剧场。</div>";
   }else{
     $("hotLibs").innerHTML=[["movie","🎬","热门电影",c.movie||0],["tv","📺","热门剧集",c.tv||0],["anime","🌸","动漫新番",c.anime||0],["variety","🎤","热门综艺",c.variety||0]]
         .map(([k,ic,t,n])=>`<div class="lib"><div class="ic">${ic}</div><div><div class="t">${t}</div><div class="c">${n} 条</div></div></div>`).join("");
@@ -1981,6 +2126,103 @@ async function saveWelfareCfg(){
   if(r.code===0){Object.assign(CFG,body);toast(body.welfare_library_enabled?"已启用福利库":"已关闭福利库");}
   else toast(r.msg||"保存失败","fail");
 }
+function renderHgdjStatus(){
+  const el=$("hgdjStatus");if(!el)return;
+  const h=(STATUS&&STATUS.hgdj)||null;
+  if(!h){el.textContent="";return;}
+  const e=h.engine||{};
+  const mb=(e.cache_bytes||0)/1048576;
+  const parts=[];
+  parts.push(h.enabled?(e.running?"引擎运行中":"引擎未运行（打开媒体库列表或稍候刷新）"):"已关闭");
+  if(h.library_total)parts.push("库内 "+h.library_total+" 部");
+  parts.push("解密缓存 "+mb.toFixed(0)+" MB / "+(e.cache_files||0)+" 集");
+  if(e.cache_max_mb)parts.push("上限 "+e.cache_max_mb+" MB");
+  if(h.enabled&&!e.node)parts.push("⚠️ 未找到 Node 运行时，可点「一键补装 Node」或在应用中心装 Node.js v24");
+  const ib=$("hgdjInstallNode");if(ib)ib.style.display=e.node?"none":"";
+  const ni=e.node_install||{};
+  if(ni.state==="running")parts.push("Node 补装中："+(ni.detail||""));
+  if(ni.state==="failed")parts.push("⚠️ Node 补装失败："+(ni.detail||""));
+  if(e.last_error)parts.push("⚠️ "+e.last_error);
+  el.textContent=parts.join(" · ");
+}
+async function saveHgdjCfg(){
+  const body={hgdj_enabled:$("hgdjEnabled").checked};
+  const r=await jpost("/v/api/ext/config",body);
+  if(r.code===0){Object.assign(CFG,body);toast(body.hgdj_enabled?"已启用红果剧场，正在建库…":"已关闭红果剧场");await loadStatus();renderLibrary();}
+  else{toast(r.msg||"保存失败","fail");$("hgdjEnabled").checked=!body.hgdj_enabled;}
+}
+async function saveHgdjCache(){
+  const v=parseInt($("hgdjCacheMb").value,10);
+  if(Number.isNaN(v)||v<0){toast("缓存上限需为不小于 0 的整数（MB）","fail");return;}
+  const body={hgdj_cache_max_mb:v};
+  const r=await jpost("/v/api/ext/config",body);
+  if(r.code===0){Object.assign(CFG,body);toast("解密缓存上限已保存");await loadStatus();renderLibrary();}
+  else toast(r.msg||"保存失败","fail");
+}
+async function diagnoseHgdj(){
+  const box=$("hgdjDiag");if(box)box.innerHTML='<div class="muted sm">检测中…（含上游列表/剧集/取流实测，约需十几秒）</div>';
+  try{
+    const r=await jpost("/v/api/ext/hgdj/diagnose",{});
+    if(r.code!==0)throw new Error(r.msg||"检测失败");
+    const checks=(r.data||{}).checks||[];
+    const allOk=checks.every(c=>c.ok);
+    if(box)box.innerHTML='<div class="sm" style="font-weight:600;margin-bottom:4px">'
+      +(allOk?"✅ 环境全通":"⚠️ 有未通过项（见下）")+'</div>'
+      +checks.map(c=>'<div class="sm" style="padding:2px 0">'+(c.ok?"✅":"❌")+" <b>"+esc(c.name)+"</b>："+esc(c.detail||"")+"</div>").join("");
+    await loadStatus();renderLibrary();
+  }catch(e){if(box)box.innerHTML='<div class="sm">检测失败：'+esc(e.message)+"</div>";}
+}
+async function installHgdjNode(){
+  if(!confirm("将下载官方 Node.js LTS（约 30MB）到本应用状态目录，不影响系统。继续？"))return;
+  const r=await jpost("/v/api/ext/hgdj/install-node",{});
+  if(r.code!==0){toast(r.msg||"补装启动失败","fail");return;}
+  toast("Node 补装已开始，状态见下方");
+  const timer=setInterval(async()=>{
+    await loadStatus();renderLibrary();
+    const ni=((STATUS&&STATUS.hgdj||{}).engine||{}).node_install||{};
+    if(ni.state!=="running"){clearInterval(timer);
+      toast(ni.state==="done"?("✅ "+(ni.detail||"Node 已就绪")):("⚠️ "+(ni.detail||"补装失败")),ni.state==="done"?"ok":"fail");
+      if(ni.state==="done")diagnoseHgdj();}
+  },3000);
+}
+async function refreshHgdjLib(){
+  const r=await jpost("/v/api/ext/hgdj/refresh",{});
+  toast(r.code===0?"已开始重新建库，稍候刷新页面看数量":(r.msg||"启动失败"),r.code===0?"ok":"fail");
+}
+function renderAdvanced(){
+  if(!CFG)return;
+  const set=(id,v)=>{const el=$(id);if(el)el.checked=v!==false;};
+  set("advFollow",CFG.follow_enabled);set("advHealth",CFG.source_health_enabled);
+  set("advHeal",CFG.domain_heal_enabled);set("advMeta",CFG.metadata_enabled);
+  set("advRelated",CFG.related_enabled);
+  const t=$("advTmdb");if(t)t.checked=CFG.tmdb_enabled===true;
+  if($("advTmdbLang"))$("advTmdbLang").value=CFG.tmdb_language||"zh-CN";
+  if($("advTmdbTimeout"))$("advTmdbTimeout").value=CFG.tmdb_timeout??5;
+}
+async function saveAdv(key,val){
+  const body={};body[key]=val;
+  const r=await jpost("/v/api/ext/config",body);
+  if(r.code===0){CFG[key]=val;toast("已保存");}else{toast(r.msg||"保存失败","fail");renderAdvanced();}
+}
+async function saveAdvTmdb(){
+  const body={tmdb_language:$("advTmdbLang").value.trim()||"zh-CN",
+              tmdb_timeout:Math.max(1,Math.min(30,parseInt($("advTmdbTimeout").value,10)||5))};
+  const r=await jpost("/v/api/ext/config",body);
+  if(r.code===0){Object.assign(CFG,body);toast("已保存");markClean($("advTmdbLang"));}
+  else toast(r.msg||"保存失败","fail");
+}
+// 保存模型统一：带「保存」按钮的卡片改动后标 dirty（按钮加圆点），
+// 切页时提醒未保存；保存成功（jpost config）自动清除。
+const _dirtyCards=new Set();
+function _cardOf(el){return el&&el.closest?el.closest(".card"):null;}
+function markClean(el){const c=_cardOf(el);if(c){_dirtyCards.delete(c);c.classList.remove("dirty");}}
+document.addEventListener("input",e=>{
+  const c=_cardOf(e.target);if(!c)return;
+  const btn=[...c.querySelectorAll("button")].find(b=>/保存/.test(b.textContent));
+  if(!btn)return;
+  if(e.target.type==="checkbox"&&e.target.hasAttribute("onchange"))return;
+  _dirtyCards.add(c);c.classList.add("dirty");
+});
 async function refreshHot(){
   toast("开始刷新榜单…");
   const r=await jpost("/v/api/ext/hot/refresh",{});
@@ -2642,6 +2884,43 @@ async function drRetry(key){
 
 /* >>> PRIVATE:IDJ */
 /* ---------- idj1 插件订阅管理 ---------- */
+function idjImportSummary(d){
+  const imp=(d&&d.import)||{};
+  const src=(d&&d.sources)||{};
+  const items=imp.items||[];
+  const added=imp.added??items.filter(x=>x.change==="add").length??src.added??0;
+  const updated=imp.updated??items.filter(x=>x.change==="updated").length??0;
+  const filtered=(imp.errors||[]).filter(e=>(e.error||"").includes("过滤"));
+  const realErr=(imp.errors||[]).filter(e=>!(e.error||"").includes("过滤"));
+  const replaced=items.reduce((n,x)=>n+((x.replaced||[]).length),0);
+  let h='<span style="color:var(--ok,#3a9)">导入完成：新增 '+added+(updated?'，更新 '+updated:'')
+    +(replaced?'（替换旧版 '+replaced+' 个）':'')+'</span>';
+  if(filtered.length)h+='<br/><span class="tag warn">已过滤 '+filtered.length+' 个小说/音乐插件</span>';
+  if(realErr.length)h+='<br/><span class="tag warn">'+esc(String(realErr.length))+' 项失败：'+esc(realErr.slice(0,3).map(e=>(e.name?e.name+" ":"")+(e.error||"")).join("；"))+'</span>';
+  return h;
+}
+async function importIdjFiles(){
+  const msg=$("idjImportMsg");
+  const files=Array.from(($("idjFiles")||{}).files||[]);
+  if(!files.length){msg.innerHTML='<span class="hint" style="color:var(--danger)">请先选择要上传的 .json / .idjplugin 文件</span>';return;}
+  const lines=[];
+  for(const f of files){
+    if(f.size>8*1024*1024){lines.push(esc(f.name)+'：超过 8MB 上限，已跳过');continue;}
+    msg.innerHTML='<span class="muted sm">正在导入 '+esc(f.name)+'…</span>';
+    try{
+      const text=await f.text();
+      const name=f.name.replace(/\.(json|idjplugin|txt)$/i,"");
+      const r=await jpost("/v/api/ext/source/import-idj",{text,name});
+      if(r.code!==0)lines.push(esc(f.name)+'：<span class="hint" style="color:var(--danger)">导入失败：'+esc(r.msg||"")+'</span>');
+      else lines.push(esc(f.name)+'：'+idjImportSummary(r.data||{}));
+    }catch(e){lines.push(esc(f.name)+'：<span class="hint" style="color:var(--danger)">导入出错：'+esc(String(e))+'</span>');}
+  }
+  msg.innerHTML=lines.join("<br/>");
+  $("idjFiles").value="";
+  toast("idj 文件导入完成");
+  await loadIdjPlugins();
+  try{await loadStatus();}catch(e){}
+}
 async function importIdjSubscription(kind){
   const msg=$("idjImportMsg");msg.innerHTML='<span class="muted sm">正在解析并导入 idj 插件，请稍候…</span>';
   const payload={};
@@ -2657,46 +2936,139 @@ async function importIdjSubscription(kind){
   try{
     const r=await jpost("/v/api/ext/source/import-idj",payload);
     if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">导入失败：'+esc(r.msg||"")+'</span>';return;}
-    const d=r.data||{};
-    const imp=d.import||{};
-    const src=d.sources||{};
-    const added=imp.added||src.added||0;
-    const filtered=(imp.errors||[]).filter(e=>(e.error||"").includes("过滤"));
-    const realErr=(imp.errors||[]).filter(e=>!(e.error||"").includes("过滤"));
-    let h='<span style="color:var(--ok,#3a9)">导入完成：新增 '+added+'</span>';
-    if(filtered.length)h+='<br/><span class="tag warn">已过滤 '+filtered.length+' 个小说/音乐插件</span>';
-    if(realErr.length)h+='<br/><span class="tag warn">'+esc(String(realErr.length))+' 项失败</span>';
-    msg.innerHTML=h;
+    msg.innerHTML=idjImportSummary(r.data||{});
     $("idjSubUrl").value="";$("idjSubText").value="";
     toast("idj 插件导入完成");
     await loadIdjPlugins();
     try{await loadStatus();}catch(e){}
   }catch(e){msg.innerHTML='<span class="hint" style="color:var(--danger)">导入出错：'+esc(String(e))+'</span>';}
 }
+let IDJ_PLUGS=[],IDJ_SUBS=[];
+function idjHealthTag(s){
+  const h=s.health;
+  if(!h)return '<span class="tag" style="opacity:.6">未探测</span>';
+  if(h.ok)return '<span class="tag" style="color:#0a7">健康 '+(h.ms??"")+'ms</span>';
+  return '<span class="tag warn" title="'+esc(h.error||"")+'">失败</span>';
+}
+function idjFiltered(){
+  const f=($("idjFilter")||{}).value||"all";
+  return IDJ_PLUGS.filter(s=>{
+    if(f==="adult")return !!s.adult;
+    if(f==="nonadult")return !s.adult;
+    if(f==="enabled")return !!s.enabled;
+    if(f==="disabled")return !s.enabled;
+    if(f==="unhealthy")return !!(s.health&&s.health.ok===false);
+    if(f==="standalone")return !!s.standalone;
+    return true;
+  });
+}
+function renderIdjSubs(){
+  const box=$("idjSubs");if(!box)return;
+  if(!IDJ_SUBS.length){box.innerHTML='<div class="muted sm">尚无已保存的订阅源（按 URL 导入一次后自动保存）。</div>';return;}
+  let h='<div class="subgrp">';
+  IDJ_SUBS.forEach((s,i)=>{
+    const when=s.last_import_at?new Date(s.last_import_at*1000).toLocaleString():"未成功导入";
+    const meta='上次导入 '+esc(when)+(s.plugin_count!=null?' · '+s.plugin_count+' 个插件':'')
+      +(s.last_errors?' · '+s.last_errors+' 项失败':'');
+    const err=s.last_error?'<br/><span class="tag warn">'+esc(s.last_error)+'</span>':'';
+    h+='<div class="subrow"><span>'+esc(s.name||"订阅源")+'<br/><span class="muted sm">'+esc(s.url)+'</span>'
+      +'<br/><span class="muted sm">'+meta+'</span>'+err+'</span>'
+      +'<span style="display:flex;align-items:center;gap:8px">'
+      +'<button class="small" style="padding:2px 8px" onclick="idjUpdateSubsIdx('+i+')">更新</button>'
+      +'<button class="small" style="padding:2px 8px" onclick="idjRemoveSubIdx('+i+')">删记录</button>'
+      +'</span></div>';
+  });
+  box.innerHTML=h+'</div>';
+}
+function renderIdjPlugins(){
+  const box=$("idjMgmt");if(!box)return;
+  if(!IDJ_PLUGS.length){box.innerHTML='<div class="muted sm">尚未导入 idj 插件，请在上方粘贴订阅或整包导入。</div>';return;}
+  const plugs=idjFiltered();
+  let h='<div class="subgrp"><div class="subgrp-t">共 '+IDJ_PLUGS.length+' 个插件，当前筛选 '+plugs.length+' 个</div>';
+  plugs.forEach(s=>{
+    const ready=s.script_ready!==false;
+    const tag=s.enabled?'<span class="tag">已启用</span>'
+      :'<span class="tag warn">'+(ready?'已停用':'脚本未就绪')+'</span>';
+    const ver=s.version?'<span class="tag" style="opacity:.7">v'+esc(s.version)+'</span>':'';
+    const solo=s.standalone?'<span class="tag warn">独立库</span>':'';
+    const cb=ready?('<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">'
+      +'<input type="checkbox" '+(s.enabled?"checked":"")+' onchange="idjToggle(this,\''+esc(s.key)+'\')" '
+      +'style="width:14px;height:14px;accent-color:var(--accent)"/>启用</label>'):'';
+    const del='<button class="small" style="padding:2px 8px" onclick="idjRemove(\''+esc(s.key)+'\',\''+esc(s.name)+'\')">删</button>';
+    h+='<div class="subrow"><span>'+esc(s.name)
+      +' <span class="tag" style="opacity:.7">'+esc(s.type||"video")+(s.adult?'·A':'')+'</span> '+ver+' '+solo+'</span>'
+      +'<span style="display:flex;align-items:center;gap:8px">'+idjHealthTag(s)+tag+cb+del+'</span></div>';
+  });
+  box.innerHTML=h+'</div>';
+}
 async function loadIdjPlugins(){
   const box=$("idjMgmt");if(!box)return;
   try{
     const r=await jget("/v/api/ext/idj/status");
     if(r.code!==0){box.innerHTML='<div class="hint">加载失败</div>';return;}
-    const d=r.data||{},plugs=(d.plugins||[]);
-    if(!plugs.length){box.innerHTML='<div class="muted sm">尚未导入 idj 插件，请在上方粘贴订阅或整包导入。</div>';return;}
-    let h='<div class="subgrp"><div class="subgrp-t">共 '+plugs.length+' 个插件</div>';
-    plugs.forEach(s=>{
-      const ready=s.script_ready!==false;
-      const tag=s.enabled?'<span class="tag">已启用</span>'
-        :'<span class="tag warn">'+(ready?'已停用':'脚本未就绪')+'</span>';
-      const typeTxt=esc(s.type||"video");
-      const cb=ready?('<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">'
-        +'<input type="checkbox" '+(s.enabled?"checked":"")+' onchange="idjToggle(this,\''+esc(s.key)+'\')" '
-        +'style="width:14px;height:14px;accent-color:var(--accent)"/>启用</label>'):'';
-      const del='<button class="small" style="padding:2px 8px" onclick="idjRemove(\''+esc(s.key)+'\',\''+esc(s.name)+'\')">删</button>';
-      h+='<div class="subrow"><span>'+esc(s.name)
-        +' <span class="tag" style="opacity:.7">'+typeTxt+(s.adult?'·A':'')+'</span></span>'
-        +'<span style="display:flex;align-items:center;gap:8px">'+tag+cb+del+'</span></div>';
-    });
-    h+='</div>';
-    box.innerHTML=h;
+    const d=r.data||{};
+    IDJ_PLUGS=d.plugins||[];IDJ_SUBS=d.subscriptions||[];
+    const btn=$("idjClearStandaloneBtn");
+    if(btn)btn.textContent="一键取消全部独立库"+(d.standalone_count?"（当前 "+d.standalone_count+" 个）":"");
+    renderIdjSubs();renderIdjPlugins();
   }catch(e){box.innerHTML='<div class="hint" style="color:var(--danger)">'+esc(String(e))+'</div>';}
+}
+async function idjUpdateSubs(url){
+  const msg=$("idjImportMsg");msg.innerHTML='<span class="muted sm">正在更新订阅，请稍候…</span>';
+  try{
+    const r=await jpost("/v/api/ext/idj/subscription-update",url?{url}:{});
+    if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">更新失败：'+esc(r.msg||"")+'</span>';return;}
+    const lines=((r.data||{}).results||[]).map(x=>x.ok
+      ?esc(x.url)+'：'+idjImportSummary({import:x.import})
+      :esc(x.url)+'：<span class="hint" style="color:var(--danger)">'+esc(x.error||"失败")+'</span>');
+    msg.innerHTML=lines.join("<br/>")||"无已保存订阅";
+    toast("订阅更新完成");
+    await loadIdjPlugins();try{await loadStatus();}catch(e){}
+  }catch(e){msg.innerHTML='<span class="hint" style="color:var(--danger)">更新出错：'+esc(String(e))+'</span>';}
+}
+function idjUpdateSubsIdx(i){const s=IDJ_SUBS[i];if(s)idjUpdateSubs(s.url);}
+async function idjRemoveSubIdx(i){
+  const s=IDJ_SUBS[i];if(!s)return;
+  if(!confirm("删除订阅源记录？已装插件不受影响。\n"+s.url))return;
+  const r=await jpost("/v/api/ext/idj/subscription-remove",{url:s.url});
+  if(r.code===0){toast("已删除记录");await loadIdjPlugins();}else toast(r.msg||"删除失败","fail");
+}
+async function idjBulkToggle(on){
+  const keys=idjFiltered().map(s=>s.key);
+  if(!keys.length){toast("当前筛选下没有插件","fail");return;}
+  if(!confirm("确定"+(on?"启用":"停用")+"当前筛选的 "+keys.length+" 个插件？"))return;
+  const r=await jpost("/v/api/ext/idj/bulk-toggle",{keys,enabled:on});
+  if(r.code===0){toast("已"+(on?"启用":"停用")+" "+((r.data||{}).done??keys.length)+" 个");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+  else toast(r.msg||"操作失败","fail");
+}
+async function idjHealthProbe(){
+  const msg=$("idjImportMsg");msg.innerHTML='<span class="muted sm">正在逐个探测插件健康（串行，最多约 90 秒）…</span>';
+  try{
+    const r=await jpost("/v/api/ext/idj/health-probe",{});
+    if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">探测失败：'+esc(r.msg||"")+'</span>';return;}
+    const d=r.data||{};
+    msg.innerHTML='健康探测完成：正常 '+(d.ok_count??0)+' 个，失败 '+(d.fail_count??0)+' 个'
+      +((d.skipped||[]).length?'，预算内未探 '+(d.skipped||[]).length+' 个（再点一次继续）':'');
+    await loadIdjPlugins();
+  }catch(e){msg.innerHTML='<span class="hint" style="color:var(--danger)">探测出错：'+esc(String(e))+'</span>';}
+}
+async function idjDisableUnhealthy(){
+  if(!confirm("停用全部最近一次调用失败的插件？"))return;
+  const r=await jpost("/v/api/ext/idj/bulk-toggle",{scope:"unhealthy",enabled:false});
+  if(r.code===0){toast("已停用 "+((r.data||{}).done??0)+" 个不健康插件");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+  else toast(r.msg||"操作失败","fail");
+}
+async function idjDedupe(){
+  if(!confirm("清理同插件的重复份？每组保留已启用/脚本就绪的一份，其余删除。"))return;
+  const r=await jpost("/v/api/ext/idj/dedupe",{});
+  if(r.code===0){const d=r.data||{};toast(d.removed_count?("已清理 "+d.removed_count+" 个重复插件"):"没有重复插件");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+  else toast(r.msg||"操作失败","fail");
+}
+async function idjClearStandalone(){
+  if(!confirm("取消全部 idj 独立库标记？独立库卡片会消失，插件本身不受影响。"))return;
+  const r=await jpost("/v/api/ext/idj/standalone-clear",{});
+  if(r.code===0){toast("已取消 "+((r.data||{}).cleared??0)+" 个独立库标记");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+  else toast(r.msg||"操作失败","fail");
 }
 async function idjToggle(el,key){
   try{
@@ -3145,8 +3517,15 @@ async function applyConfigRestore(){
   }catch(e){toast('恢复失败：'+e.message,'fail');}
 }
 async function resetAll(){
-  if(!confirm("确定一键重置？\n\n将清空所有设置与已导入的资源站列表。\n重置后可在「资源站」用「恢复内置」找回内置源。"))return;
+  if(!confirm("确定一键重置？\n\n将清空所有设置与已导入的资源站列表。\n会先自动下载一份脱敏配置备份，备份失败则取消重置。"))return;
   try{
+    const br=await jget('/v/api/ext/config/export');
+    if(br.code!==0)throw new Error(br.msg||'备份导出失败，已取消重置');
+    const blob=new Blob([JSON.stringify(br.data,null,2)],{type:'application/json'});
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+    a.download='fnmedia-config-before-reset.json';document.body.appendChild(a);a.click();
+    setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
+    if(!confirm("备份已下载。\n\n再次确认：现在清空所有设置与资源站列表？"))return;
     const j=await jpost("/v/api/ext/config/reset",{});
     if(j.code!==0)throw new Error(j.msg||"重置失败");
     $("resetMsg").textContent="✅ 重置完成";

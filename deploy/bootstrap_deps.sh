@@ -36,6 +36,13 @@ PIP_MIRRORS=(
 )
 [ -n "${FNMEDIA_PIP_INDEX:-}" ] && PIP_MIRRORS=("$FNMEDIA_PIP_INDEX" "${PIP_MIRRORS[@]}")
 
+# ---------- 0. Python 版本下限（requires >=3.11） ----------
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+  echo "系统 python3 版本过低（$(python3 -V 2>&1)），需要 >= 3.11" >&2
+  log "python3 版本过低: $(python3 -V 2>&1)"
+  exit 2
+fi
+
 # ---------- 1. venv ----------
 # 已有可用 venv 且核心包齐全：直接通过（升级场景不重复安装，秒退）。
 if [ -x "$PYBIN" ] && "$PYBIN" -c 'import fastapi,uvicorn,httpx' >/dev/null 2>&1; then
@@ -105,6 +112,12 @@ PY
 then
   echo "依赖已安装但自检 import 失败（平台/Python 版本不兼容）" >&2
   exit 4
+fi
+
+# wasmtime 是可选重依赖（dduo WASM 源惰性导入）：缺失只降级相关功能，
+# 不判定安装失败，但要在日志里明说，避免“装成功却用不了”无从排查。
+if ! "$PYBIN" -c 'import wasmtime' >/dev/null 2>&1; then
+  log "警告：wasmtime 未就绪，dduo WASM 源将降级不可用（主服务不受影响）"
 fi
 
 log "依赖就绪"

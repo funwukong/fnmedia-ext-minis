@@ -392,5 +392,167 @@ class IdjStandaloneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(titles, [])
 
 
+class IdjPlayableFilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_filter_keeps_only_resolvable_idj_lines(self):
+        from hls_race import _filter_idj_playable
+        targets = [
+            {"line": "好线", "url": "e1", "idj": True, "play_from": "idj-a"},
+            {"line": "死线", "url": "e2", "idj": True, "play_from": "idj-b"},
+            {"line": "普通线", "url": "https://cms.test/v.m3u8", "m3u8": True},
+        ]
+
+        async def fake_resolve(cand, timeout=None):
+            if cand.get("line") == "好线":
+                cand["url"] = "https://cdn.test/v.m3u8"
+                cand["idj"] = False
+                cand["m3u8"] = True
+                return True
+            return False
+
+        async def fake_probe(url, headers=None):
+            return url == "https://cdn.test/v.m3u8"
+
+        with patch("app._resolve_idj", new=fake_resolve), \
+                patch("hls_race._probe_playable_url", new=fake_probe):
+            kept = await _filter_idj_playable(targets)
+        self.assertEqual([t["line"] for t in kept], ["好线", "普通线"])
+
+    async def test_filter_keeps_all_when_none_resolves(self):
+        from hls_race import _filter_idj_playable
+        targets = [{"line": "死线", "url": "e2", "idj": True, "play_from": "idj-b"}]
+        with patch("app._resolve_idj", new=AsyncMock(return_value=False)):
+            kept = await _filter_idj_playable(targets)
+        self.assertEqual(kept, targets)
+
+    async def test_filter_drops_resolved_but_unprobed_line(self):
+        # 解出地址但探活失败的线也要丢掉（只解出地址 ≠ 可播）。
+        from hls_race import _filter_idj_playable
+        targets = [
+            {"line": "假活线", "url": "e1", "idj": True, "play_from": "idj-a"},
+            {"line": "真活线", "url": "e2", "idj": True, "play_from": "idj-b"},
+        ]
+
+        async def fake_resolve(cand, timeout=None):
+            cand["url"] = "https://cdn.test/%s.m3u8" % cand["line"]
+            cand["idj"] = False
+            cand["m3u8"] = True
+            return True
+
+        async def fake_probe(url, headers=None):
+            return "真活线" in url
+
+        with patch("app._resolve_idj", new=fake_resolve), \
+                patch("hls_race._probe_playable_url", new=fake_probe):
+            kept = await _filter_idj_playable(targets)
+        self.assertEqual([t["line"] for t in kept], ["真活线"])
+
+
+class IdjSubscriptionLifecycleTests(unittest.TestCase):
+    """2026-12-12 订阅优化：保存订阅源/升版替换/友好报错/批量/去重/独立库清理。"""
+
+    def setUp(self):
+        import config as cfgmod
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_state = cfgmod._STATE
+        self._old_cfg = cfgmod.config
+        self._old_sub = idjmod._SUB_DIR
+        self._old_reg = idjmod._REG
+        cfgmod._STATE = Path(self._tmp.name) / "config.json"
+        idjmod._SUB_DIR = str(Path(self._tmp.name) / "idj_sub")
+        idjmod._REG = str(Path(self._tmp.name) / "idj_sub" / "plugins.json")
+        idjmod._HEALTH_CACHE = None
+        self._cfgmod = cfgmod
+        cfgmod.config = cfgmod.Config()
+
+    def tearDown(self):
+        self._cfgmod._STATE = self._old_state
+        self._cfgmod.config = self._old_cfg
+        idjmod._SUB_DIR = self._old_sub
+        idjmod._REG = self._old_reg
+        idjmod._HEALTH_CACHE = None
+        self._tmp.cleanup()
+
+    def _bundle_v(self, version):
+        b = make_bundle()
+        b["manifest"]["version"] = version
+        return json.dumps(b)
+
+    def test_upgrade_replaces_old_and_preserves_flags(self):
+        key1 = idjmod.import_bundle(self._bundle_v("1.0.0"))[0]["key"]
+        cfg = self._cfgmod.config
+        cfg.set_source_enabled("idj-" + key1, False)
+        cfg.set_standalone("idj-" + key1, True)
+        item = idjmod.import_bundle(self._bundle_v("2.0.0"))[0]
+        self.assertEqual(item["change"], "updated")
+        self.assertEqual(len(item["replaced"]), 1)
+        self.assertNotEqual(item["key"], key1)
+        rows = [x for x in cfg.all_sources() if x.get("kind") == "idj"]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["enabled"])       # 停用状态继承
+        self.assertTrue(rows[0]["standalone"])     # 独立库标记继承
+        self.assertEqual(list(idjmod._read_registry()), [item["key"]])
+        status = idjmod.remote_status()
+        self.assertEqual(status[0]["version"], "2.0.0")
+        self.assertTrue(status[0]["standalone"])
+
+    def test_html_subscription_friendly_error_and_recorded(self):
+        with patch.object(idjmod, "_download",
+                          return_value="<html><body>主页</body></html>"):
+            with self.assertRaises(ValueError) as ctx:
+                idjmod.import_subscription("https://example.test/idj/x.json")
+        self.assertIn("已失效或迁移", str(ctx.exception))
+        subs = idjmod.subscriptions()
+        self.assertEqual(len(subs), 1)
+        self.assertIn("已失效或迁移", subs[0]["last_error"])
+
+    def test_url_import_saves_subscription(self):
+        sub = {"name": "测试订阅", "plugins": [{
+            "name": "公开测试动画 M3U", "type": "video",
+            "manifest": "https://example.test/idj/m.json"}], "cms": []}
+
+        def fake_download(url, timeout=15.0):
+            if url.endswith("sub.json"):
+                return json.dumps(sub)
+            return json.dumps(make_bundle())
+
+        with patch.object(idjmod, "_download", side_effect=fake_download):
+            res = idjmod.import_subscription("https://example.test/idj/sub.json")
+        self.assertEqual(res["added"], 1)
+        subs = idjmod.subscriptions()
+        self.assertEqual(subs[0]["name"], "测试订阅")
+        self.assertEqual(subs[0]["plugin_count"], 1)
+        self.assertTrue(idjmod.remove_subscription(subs[0]["url"]))
+        self.assertEqual(idjmod.subscriptions(), [])
+
+    def test_bulk_toggle_clear_standalone_dedupe(self):
+        key = idjmod.import_bundle(self._bundle_v("1.0.0"))[0]["key"]
+        cfg = self._cfgmod.config
+        cfg.set_standalone("idj-" + key, True)
+        self.assertEqual(idjmod.clear_standalone()["cleared"], 1)
+        out = idjmod.bulk_set_enabled([key], False)
+        self.assertEqual(out["done"], 1)
+        self.assertFalse(idjmod.remote_status()[0]["enabled"])
+        # 人工造一份同插件 id 重复份，dedupe 应删掉一份
+        reg = idjmod._read_registry()
+        reg["dupkey123456"] = dict(reg[key], key="dupkey123456")
+        idjmod._write_registry(reg)
+        Path(idjmod._script_path("dupkey123456")).write_text(
+            LEGAL, encoding="utf-8")
+        cfg.import_idj_sources([{
+            "id": "idj-dupkey123456", "name": "dup", "api": "idj://dupkey123456",
+            "kind": "idj", "enabled": True, "_script_key": "dupkey123456"}])
+        self.assertEqual(idjmod.dedupe_existing()["removed_count"], 1)
+        self.assertEqual(len(idjmod._read_registry()), 1)
+
+    def test_search_selection_caps_and_rotates(self):
+        srcs = [{"id": f"idj-{i}", "kind": "idj", "_script_key": f"k{i}",
+                 "enabled": True} for i in range(25)]
+        first = providers._select_idj_for_search(srcs)
+        second = providers._select_idj_for_search(srcs)
+        self.assertEqual(len(first), providers._IDJ_SEARCH_CAP)
+        self.assertFalse({s["id"] for s in first}
+                         & {s["id"] for s in second})
+
+
 if __name__ == "__main__":
     unittest.main()

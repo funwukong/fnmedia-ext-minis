@@ -5,8 +5,10 @@
 - 资产仅在本仓库自己的 Release 附件中按文件名规则挑选（轻量版/全功能版）；
 - 下载后强制 sha256 校验（Release 必须带同名 .sha256 附件），不符则拒绝安装；
 - 安装走 systemd-run 瞬态系统单元做自包含热替换（独立于本服务 cgroup，
-  停 fnmedia-ext 不会杀掉它）：停服→备份 state→解包 rsync 覆盖代码（保留 .venv）
-  →恢复 state→install.sh 渲染单元并重启；与 fpk 的 upgrade 生命周期等价；
+  停 fnmedia-ext 不会杀掉它）：先备份整份代码（tar，不含 .venv/state）与
+  state→停服→解包 rsync 覆盖代码（保留 .venv）→恢复 state→install.sh
+  渲染单元并重启；install.sh 失败或服务未起则从代码备份整体回滚并重启
+  旧版；与 fpk 的 upgrade 生命周期等价；
 - 升级是覆盖安装而非先卸载（保留 state/.venv）；不依赖应用中心 wizard RPC。
 - 全程只在管理页显式点击“立即更新”时触发；后台只做只读检查与提示，绝不自动安装。
 """
@@ -91,11 +93,31 @@ def _restore() -> None:
     try:
         if _STATE_FILE.exists():
             snap = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
-            # 重启后若停在“下载/安装中”，说明安装已接管，归一成完成态
+            # P0-5：重启后若仍停在“下载/安装中”，绝不能谎报完成。
+            # 以瞬态单元的结果标记为准：apply-result 写着 "OK <版本>"
+            # 才算成功（只是 done 状态没来得及落盘的重启竞态）；否则
+            # 一律按失败报，管理页可见真实状态与日志路径。
             if snap.get("status") in ("downloading", "installing"):
-                snap["status"] = "done"
-                snap["progress"] = "安装完成，服务已重启"
-                snap["finished_at"] = time.time()
+                ok_ver = ""
+                try:
+                    _txt = Path("/tmp/fnmedia-update/apply-result").read_text(
+                        encoding="utf-8").strip()
+                    if _txt.startswith("OK "):
+                        ok_ver = _txt[3:].strip()
+                except OSError:
+                    ok_ver = ""
+                if ok_ver:
+                    snap["status"] = "done"
+                    snap["progress"] = "安装完成，服务已重启"
+                    snap["updated_version"] = ok_ver
+                    snap["finished_at"] = time.time()
+                else:
+                    snap["status"] = "error"
+                    snap["progress"] = ("安装被中断：重启后仍停留在下载/安装中，"
+                                        "请检查 /tmp/fnmedia-update/apply.log")
+                    snap["last_error"] = (snap.get("last_error")
+                                          or "安装中断，未确认完成")
+                    snap["finished_at"] = time.time()
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         _log.debug("_restore failed", exc_info=True)
@@ -170,15 +192,30 @@ def _version_key(tag: str) -> tuple:
     return tuple(int(x) for x in (nums + [0, 0, 0])[:3])
 
 
+# Release tag 白名单（P1-A13）：tag 只做最小清洗后拼进 shell 脚本，
+# 恶意 tag 可注入命令。只接受 v + 三段数字 + 可选预发布后缀的规范 tag。
+_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$")
+
+
+def _is_valid_tag(tag: str) -> bool:
+    return bool(_TAG_RE.match(str(tag or "").strip()))
+
+
 def _fetch_release_sync() -> dict | None:
     """拉取最新 Release（同步，固定在工作线程执行，绝不阻塞事件循环）。
     移植上游（B13）。
 
     注意不能只用 /releases/latest：GitHub 的 latest 端点会跳过 prerelease，
     导致公开测试版（如 1.0.1-beta.1）永远检测不到。这里拉 Release 列表，
-    取非草稿中版本号最高的一个（含预发布）；同版本优先正式版。同时复用
-    预留的更新/订阅代理通道，国内直连 api.github.com 不稳定时可经代理获取。
+    取非草稿中版本号最高的一个；同版本优先正式版。
+    预发布默认不提示（P1-A10）：除非配置 updater_include_prerelease=True，
+    否则只从正式版里取最高版本，预发布版不会被当更新推送。
     """
+    try:
+        from config import config as _cfg
+        _include_pre = bool(_cfg.read("updater_include_prerelease", False))
+    except Exception:
+        _include_pre = False
     headers = {"Accept": "application/vnd.github+json",
                "User-Agent": "fnmedia-ext-updater"}
     last_err = ""
@@ -194,11 +231,13 @@ def _fetch_release_sync() -> dict | None:
                 if r.status_code != 200:
                     raise RuntimeError(f"GitHub 返回 {r.status_code}")
                 releases = r.json()
-            # 过滤草稿，按版本号取最高（含 prerelease）；同版本优先正式版
+            # 过滤草稿；预发布默认排除；tag 不合白名单的直接丢弃（P1-A13）。
             candidates = [x for x in releases
-                          if isinstance(x, dict) and not x.get("draft")]
+                          if isinstance(x, dict) and not x.get("draft")
+                          and (_include_pre or not x.get("prerelease"))
+                          and _is_valid_tag(x.get("tag_name", ""))]
             if not candidates:
-                raise RuntimeError("Release 列表为空")
+                raise RuntimeError("Release 列表为空（或无符合条件的正式版）")
             candidates.sort(
                 key=lambda x: (_version_key(x.get("tag_name", "")),
                                0 if x.get("prerelease") else 1),
@@ -446,6 +485,10 @@ def _live_root() -> Path:
 
 def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
     """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。"""
+    # tag 白名单二次校验（P1-A13）：target_version 拼进 shell 脚本，
+    # 不合规范的版本号直接拒绝，不生成脚本。
+    if not _is_valid_tag(target_version):
+        raise ValueError(f"拒绝生成更新脚本：版本号不合规范: {target_version!r}")
     root = _live_root()
     work = Path("/tmp/fnmedia-update")
     script = work / "apply-update.sh"
@@ -470,6 +513,33 @@ tar xzf "$EXTRACT/app.tgz" -C "$EXTRACT" || fail "解开 app.tgz 失败"
 [ -f "$EXTRACT/repo/VERSION" ] || fail "包内缺少 VERSION"
 NEWVER="$(cat "$EXTRACT/repo/VERSION" 2>/dev/null | tr -d '[:space:]')"
 echo "[upd] new version=$NEWVER"
+# P0-5：先备份整份代码（与 rsync 同一套排除口径），覆盖失败时整体回滚。
+# /tmp 剩余空间不足 200MB 时直接失败，不停服、不动代码。
+FREE_MB="$(df -Pm /tmp 2>/dev/null | tail -1 | awk '{{print $4}}')"
+if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 200 ]; then fail "磁盘空间不足（/tmp 剩余 ${{FREE_MB}}MB，需 200MB），已中止，未动代码"; fi
+CODEBK=/tmp/fnmedia-update/code-backup.tar.gz
+rm -f "$CODEBK"
+tar --exclude='.venv' --exclude='state' --exclude='__pycache__' --exclude='*.pyc' \
+    --exclude='proxy/assets/spiders' --exclude='proxy/assets/catvod' \
+    --exclude='proxy/assets/drpy' --exclude='*local.json' \
+    -czf "$CODEBK" -C "$ROOT" . || fail "备份代码失败"
+tar -tzf "$CODEBK" >/dev/null || fail "代码备份损坏"
+echo "[upd] code backup done: $CODEBK"
+# 覆盖后失败时的回滚：停服→还原代码备份→重新渲染并重启旧版。
+restore_code(){{
+  echo "[upd] rolling back code from $CODEBK"
+  [ -f "$CODEBK" ] || {{ echo "[upd] WARN: no code backup, cannot roll back"; return 1; }}
+  systemctl stop fnmedia-ext.service || true
+  tar xzf "$CODEBK" -C "$ROOT" || {{ echo "[upd] rollback extract failed"; return 1; }}
+  find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
+  bash "$ROOT/deploy/install.sh" || {{ echo "[upd] rollback restart failed"; return 1; }}
+  sleep 3
+  systemctl is-active --quiet fnmedia-ext.service
+}}
+fail_after_replace(){{
+  restore_code || echo "[upd] WARN: rollback failed, manual reinstall required"
+  fail "$*"
+}}
 # 备份运行态：state 和 DRPY 本地配置；已移除的 Jar 资产不再保留。
 BK=/tmp/fnmedia-update/state-backup.tar.gz
 rm -f "$BK" /tmp/fnmedia-update/localjson-backup.tar.gz
@@ -510,13 +580,13 @@ fi
 find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
 echo "[upd] code replaced; installed VERSION=$(cat "$ROOT/VERSION" 2>/dev/null)"
 # 渲染 systemd 单元并重启（install.sh 内部会 daemon-reload/enable/restart）
-bash "$ROOT/deploy/install.sh" || fail "install.sh 启动失败"
+bash "$ROOT/deploy/install.sh" || fail_after_replace "install.sh 启动失败"
 sleep 3
 if systemctl is-active --quiet fnmedia-ext.service; then
   echo "[upd] OK service active; VERSION=$(cat "$ROOT/VERSION")"
   echo "OK $NEWVER" > "$MARK"
 else
-  fail "服务未正常启动"
+  fail_after_replace "服务未正常启动"
 fi
 """
     script.write_text(body, encoding="utf-8")

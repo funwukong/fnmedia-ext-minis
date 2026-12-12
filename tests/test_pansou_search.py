@@ -58,10 +58,21 @@ def _transport(payload=None, status=200, raw=None, capture=None,
 
 
 class PansouSearchAdapterTests(unittest.TestCase):
-    def test_base_constant_is_user_supplied_instance(self):
-        # 2026-11-13：地址改为可配置（pansou_url），默认仍是该实例。
-        self.assertEqual(pansou._pansou_base_url(),
-                         "https://bus.wulii.eu.cc")
+    def setUp(self):
+        # 默认地址已留空（不把搜索词发给第三方实例）；适配器测试注入
+        # 一个假实例地址，走 MockTransport 不碰真实网络。
+        from unittest.mock import patch
+        self._url_patch = patch.object(
+            pansou, "_pansou_base_url",
+            return_value="https://pansou.example.test")
+        self._url_patch.start()
+        self.addCleanup(self._url_patch.stop)
+
+    def test_default_base_url_is_empty(self):
+        # 2026-12-12：默认不再指向第三方实例，未配置时搜索直接返回 []。
+        self._url_patch.stop()
+        self.assertEqual(pansou._DEFAULT_PANSOU_URL, "")
+        self.assertEqual(pansou._pansou_search("流浪地球", 0), [])
 
     def test_request_shape(self):
         capture: list = []

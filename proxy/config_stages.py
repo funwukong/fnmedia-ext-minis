@@ -56,12 +56,19 @@ def migrate_versions(cfg: dict, raw: dict, *, stored_version: int | None,
         if cur < 2:
             cfg["acl_default_visible"] = False
             cfg["acl_default_online"] = False
+            # 该值是迁移自动翻出来的，非用户显式选择（P1-B2）。
+            cfg["acl_v2_auto"] = True
             cfg["config_version"] = 2
             cur = 2; migrated = acl_migrated = True
             log.info("config migration v1->v2: fail-closed defaults")
         if cur < 3:
-            cfg["acl_default_visible"] = True
-            cfg["acl_default_online"] = True
+            # 只翻转“从未被用户显式改过”的值：acl_v2_auto 为 False 表示
+            # 用户在管理页改过这两项，不再翻（P1-B2）。键缺失时按 True
+            # 处理（旧 v2 配置无该标记，沿用旧行为翻回 True）。
+            if cfg.get("acl_v2_auto", True):
+                cfg["acl_default_visible"] = True
+                cfg["acl_default_online"] = True
+            cfg["acl_v2_auto"] = False
             cfg["config_version"] = 3
             migrated = acl_migrated = True
             log.info("config migration v2->v3: fail-open defaults")
@@ -71,7 +78,8 @@ def migrate_versions(cfg: dict, raw: dict, *, stored_version: int | None,
     if migrated:
         keys.extend(("hot_limit", "hot_per_source", "hot_pages_per_source"))
     if acl_migrated:
-        keys.extend(("acl_default_visible", "acl_default_online", "config_version"))
+        keys.extend(("acl_default_visible", "acl_default_online", "acl_v2_auto",
+                     "config_version"))
     if version_normalized:
         keys.append("config_version")
     if keys:
@@ -84,8 +92,15 @@ def maintain_admin_token(cfg: dict, *, now: int, new_token, log) -> bool:
     """Ensure current token metadata; return whether a persist is needed."""
     changed = False
     if not cfg.get("admin_token"):
-        cfg["admin_token"] = new_token()
+        token = new_token()
+        cfg["admin_token"] = token
         cfg["admin_token_created_at"] = now
+        # 首次生成即记入服务日志（仅显示一次）：owner 凭它首次登录管理页，
+        # 登录后可在管理页轮换。日志只在 NAS 本地，读取权限等同于读
+        # state/config.json 的 admin_token 字段，不扩大信任边界。
+        log.warning("admin_token generated (first install, shown once): %s — "
+                    "请妥善保存，用于管理页登录；登录后可在管理页轮换",
+                    token)
         return True
     if not cfg.get("admin_token_created_at"):
         cfg["admin_token_created_at"] = now

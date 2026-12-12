@@ -31,10 +31,41 @@ except ImportError:  # 独立运行缺少 fnlog 时退回标准 logging
 
 _log = get_logger("fnmedia_authx")
 
-SECRET = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
-APIKEY = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+# 官方前端共享密钥（P1-A8）：硬编码值仅作回退。优先从运行时本地配置取：
+# ① 环境变量 FNMEDIA_AUTHX_SECRET / FNMEDIA_AUTHX_APIKEY；
+# ② state/authx_secret.json（{"secret": ..., "api_key": ...}，不入库、不进包）。
+# 两者都没有时才用内置值（已公开在仓库历史里，轮换需改本地配置）。
+_SECRET_FALLBACK = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
+_APIKEY_FALLBACK = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+
+
+def _load_authx_keys() -> tuple[str, str]:
+    import os
+    secret = os.environ.get("FNMEDIA_AUTHX_SECRET", "").strip()
+    api_key = os.environ.get("FNMEDIA_AUTHX_APIKEY", "").strip()
+    if secret and api_key:
+        return secret, api_key
+    try:
+        from pathlib import Path
+        _p = Path(__file__).resolve().parent.parent / "state" / "authx_secret.json"
+        if _p.is_file():
+            _d = json.loads(_p.read_text(encoding="utf-8"))
+            secret = str(_d.get("secret") or secret or "").strip()
+            api_key = str(_d.get("api_key") or api_key or "").strip()
+    except Exception:
+        _log.debug("_load_authx_keys failed", exc_info=True)
+    if not secret or not api_key:
+        _log.debug("authx 使用内置回退密钥（建议在 state/authx_secret.json 配置）")
+        secret = secret or _SECRET_FALLBACK
+        api_key = api_key or _APIKEY_FALLBACK
+    return secret, api_key
+
+
+SECRET, APIKEY = _load_authx_keys()
 UPSTREAM = "/var/run/trim_media_upstream.sock"   # 接管态下直连官方
 TARGET = "/var/run/trim_media.sock"               # 未接管时用
+# authx 响应总字节上限（P1-A12）：官方接口返回小 JSON，10MB 已极宽。
+_MAX_RESP_BYTES = 10 * 1024 * 1024
 
 
 def _md5(s: str) -> str:
@@ -98,6 +129,8 @@ def call(method: str, path: str, params: dict | None = None, body: Any = None,
         req += f"{k}: {v}\r\n"
     req += f"Content-Length: {len(payload)}\r\n\r\n"
     s.sendall(req.encode() + payload)
+    # 响应总字节上限（P1-A12）：原先 recv 循环无上限累积；超时后静默吞错
+    # 继续解析不完整 body。超限或超时都直接抛错，不解析半截响应。
     chunks = b""
     try:
         while True:
@@ -105,8 +138,13 @@ def call(method: str, path: str, params: dict | None = None, body: Any = None,
             if not c:
                 break
             chunks += c
+            if len(chunks) > _MAX_RESP_BYTES:
+                s.close()
+                raise RuntimeError(
+                    f"authx 响应超限（>{_MAX_RESP_BYTES} 字节）")
     except socket.timeout:
-        pass
+        s.close()
+        raise TimeoutError("authx 响应超时（服务端未在限时内回完）")
     s.close()
     head, _, b = chunks.partition(b"\r\n\r\n")
     if b"chunked" in head.lower():

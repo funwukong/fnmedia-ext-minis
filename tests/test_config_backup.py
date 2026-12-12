@@ -174,3 +174,31 @@ def test_backup_config_no_state_file_returns_none(monkeypatch, tmp_path):
     _patch_state(monkeypatch, tmp_path)
     assert config_mod._backup_config() is None
     assert not _backup_dir(tmp_path).exists()
+
+
+def test_persist_backs_up_pre_write_value(monkeypatch, tmp_path):
+    # P0-6 写前备份：备份里必须是写前的值，绝不能出现刚写入的新值。
+    # 旧实现是写后备份——新值一写坏，最新备份就是这份坏配置，等于没有回滚能力。
+    _patch_state(monkeypatch, tmp_path)
+    c = config_mod.Config()
+    c.save({"hot_limit": 111})
+    c.save({"hot_limit": 222})
+    kept = [json.loads(p.read_text(encoding="utf-8")).get("hot_limit")
+            for p in _backup_dir(tmp_path).glob("config-*.json")]
+    assert 111 in kept  # 第二次保存前的旧值必须被备份
+    assert 222 not in kept  # 刚写入的新值绝不能出现在备份里
+
+
+def test_backup_bytes_equal_pre_write_file(monkeypatch, tmp_path):
+    # 3C：备份内容断言升级——备份文件字节必须等于写前磁盘文件字节，
+    # 而不仅是“某键等于旧值”。写前备份若只拷了内存快照，磁盘文件
+    # 与内存不一致时备份即失真。
+    state = _patch_state(monkeypatch, tmp_path)
+    c = config_mod.Config()
+    c.save({"hot_limit": 111})
+    pre_write = state.read_bytes()
+    c.save({"hot_limit": 222})
+    backups = sorted(_backup_dir(tmp_path).glob("config-*.json"),
+                     key=lambda p: p.stat().st_mtime, reverse=True)
+    assert backups, "应至少有一份备份"
+    assert backups[0].read_bytes() == pre_write

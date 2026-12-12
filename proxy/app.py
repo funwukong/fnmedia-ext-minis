@@ -238,38 +238,37 @@ _AGG_BYTES: dict[str, int] = {}  # cache_key -> 该条字节估算
 _AGG_BYTES_TOTAL = 0             # 当前总量（运行值）
 
 
-# 单条聚合结果的估算遍历上限：重 brief 有上万节点，全量遍历是纯 CPU 税。
-# 到达上限即停止并按"已统计的节点数"线性外推——淘汰决策只需要量级正确，
-# 且条数上限 800 已兜住最坏情况。实测典型重 brief 在 3000~6000 节点。
-_AGG_EST_MAX_NODES = 2000
-
-
+# 单条聚合结果的字节估算：真实采样（P1-C9）。原先遍历 2000 节点后
+# 截断外推，注释自认最坏 897MB、128MB 上限可能不触发。
+# 现取前 5 条 brief 实测 JSON 长度求均值 × 总条数；空结果记 64B。
+# 估算只用于淘汰决策，不要求精确，但量级须真实。
 def _agg_entry_bytes(result) -> int:
-    """聚合结果的字节估算（有界遍历）：字符串按长度、dict 固定 64B、
-    list/tuple 固定 16B、其余标量 16B；节点数超过 _AGG_EST_MAX_NODES
-    后停止遍历并外推，估算只用于淘汰决策，不要求精确。"""
+    if not result:
+        return 64
+    if isinstance(result, dict):
+        try:
+            return len(json.dumps(result, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return 64
+    n = len(result)
+    sample = result[:5]
     total = 0
-    nodes = 0
-    stack = [result]
-    while stack and nodes < _AGG_EST_MAX_NODES:
-        nodes += 1
-        o = stack.pop()
-        if isinstance(o, str):
-            total += len(o)
-        elif isinstance(o, dict):
+    for b in sample:
+        try:
+            total += len(json.dumps(b, ensure_ascii=False))
+        except (TypeError, ValueError):
             total += 64
-            stack.extend(o.keys())
-            stack.extend(o.values())
-        elif isinstance(o, (list, tuple)):
-            total += 16
-            stack.extend(o)
-        else:
-            total += 16
-    # 截断时剩余节点数量未知；按"已统计节点均摊字节 × 剩余估算"会需要
-    # 总节点数，这里改用保守外推：已统计字节按剩余待处理栈深放大。
-    if stack:
-        total = int(total * (1 + len(stack) / max(1, nodes)))
-    return total
+    avg = total / max(1, len(sample))
+    return int(avg * n) + 64
+
+
+def _agg_cache_clear() -> None:
+    """清空聚合缓存并同步清字节记账（P1-C9）：原先多处直接 clear()
+    后不重建记账，管理页缓存统计不可信。所有清空都走这里。"""
+    global _AGG_BYTES_TOTAL
+    _AGG_CACHE.clear()
+    _AGG_BYTES.clear()
+    _AGG_BYTES_TOTAL = 0
 
 
 def _agg_cache_drop(cache_key: str) -> None:
@@ -391,7 +390,9 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
 # HGDJ（红果短剧）：库根节点可收藏与否由 is_hgdj_series 判定；供 mediadb/mdb/item
 # 分支与 play_play 用。
 def hgdj_enabled() -> bool:
-    return hgdjmod.enabled()
+    # 官方路线：红果走 CMS 源 + 独立库，自建虚拟库入口停用；
+    # 引擎开关仍由 hgdjmod.enabled() 管（管理页红果卡）。
+    return False
 
 
 
@@ -1255,14 +1256,8 @@ async def lifespan(app: FastAPI):
                     app.state.auto_cache_next_run = None
                     continue
                 started = time.monotonic()
-                # 1) 搜索/聚合缓存：清完立刻重建字节记账（否则预算按陈旧总量误判）
-                _search_cache.clear()
-                _AGG_CACHE.clear()
-                try:
-                    _rebuild_agg_bytes()
-                except Exception:  # noqa: BLE001
-                    _log.debug("auto cache clear: agg bytes rebuild failed",
-                               exc_info=True)
+                # 1) 搜索/聚合缓存：清完即同步清字节记账（P1-C9，走统一函数）。
+                _agg_cache_clear()
                 # 2) 榜单：只在明显过期时清，避免每轮把热门榜打空
                 try:
                     # charts.py 提供 stale(interval) 与 status()；没有 meta()。
@@ -1640,7 +1635,7 @@ async def _access(request: Request, call_next):
                                           "/v/api/v1/search/",
                                           "/v/api/v1/favorite/",
                                           "/v/api/ext/favorite")):
-            _u = fnusersmod.resolve(request)
+            _u = await asyncio.to_thread(fnusersmod.resolve, request)
             if _u.get("known"):
                 _marks_tokens = marksmod.set_current_user(
                     _u.get("guid"), bool(_u.get("is_admin")))
@@ -1710,8 +1705,9 @@ _LIVE_MERGE_PATHS = {"/v/api/v1/mediadb/list", "/v/api/v1/mediadb/sum",
 # 虚拟库接口的错误兜底：这些路径一旦抛异常，飞牛网页端只会显示
 # “网络异常，请检查后重试”（TV/App 会显示库内空态或自行重试）。把未捕获
 # 异常收敛成同构 code=-1 JSON（HTTP 200），既保留可读原因，也不让整页崩掉。
-_SAFE_ERROR_PATHS = ("/v/api/v1/mediadb/", "/v/api/v1/item/",
-                     "/v/api/v1/mdb/", "/v/api/v1/search/")
+# 收敛范围（P1-A4）：全部 /v/api/v1/* 透传类路径——官方本地播放/收藏/
+# 历史等请求也可能因代理侧一个未捕获异常变 500，网页端同样显示“网络异常”。
+_SAFE_ERROR_PATHS = ("/v/api/v1/",)
 
 
 def _empty_item_list_payload(title: str = "在线片库",
@@ -1732,10 +1728,20 @@ def _safe_error_payload(path: str) -> dict:
 # 网页端有界等待超时后仍在跑的翻页任务：强引用 + 完成即丢弃。
 # asyncio 只对 Task 持弱引用，不登记的话可能被 GC 中途收走，
 # 页缓存/游标就白翻了。
+# 上限（P2-26）：脱离任务原先无上限/无超时，慢源可让任务跑数分钟且
+# 越积越多。现最多保留 32 个，超限时取消最旧的未完成任务；单个任务
+# 另有 60 秒总超时（调用方 wait_for 兜底）。
 _DETACHED_WINDOW_TASKS: set = set()
+_DETACHED_WINDOW_MAX = 32
 
 
 def _keep_window_task(task) -> None:
+    if len(_DETACHED_WINDOW_TASKS) >= _DETACHED_WINDOW_MAX:
+        # 超限：取消最旧的未完成任务，避免无限堆积。
+        for old in list(_DETACHED_WINDOW_TASKS):
+            if not old.done():
+                old.cancel()
+                break
     _DETACHED_WINDOW_TASKS.add(task)
     task.add_done_callback(_DETACHED_WINDOW_TASKS.discard)
 
@@ -1823,15 +1829,27 @@ _RETRIABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
 
 
 async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
-                        *, tries: int = 3, timeout: float | None = 20.0):
+                        *, tries: int = 3, timeout: float | None = 20.0,
+                        deadline: float | None = None):
     """带重试的外站 GET。成功（2xx/3xx 或不可重试状态码）即返回；网络异常或
-    可重试状态码指数退避后重试，最后一次把原始响应/异常交给调用方。"""
+    可重试状态码指数退避后重试，最后一次把原始响应/异常交给调用方。
+    deadline：loop.time() 绝对时间戳（2A/P1-D5）；到点即停，不再发起新尝试，
+    每次尝试的超时取 min(timeout, 剩余时间)，总耗时封顶。"""
     client = ext_client(req)
     last_exc: Exception | None = None
     r = None
+    loop = asyncio.get_running_loop()
     for attempt in range(tries):
+        if deadline is not None and loop.time() >= deadline:
+            break
+        per_try = timeout
+        if deadline is not None:
+            remain = deadline - loop.time()
+            if remain <= 0:
+                break
+            per_try = remain if timeout is None else min(timeout, remain)
         try:
-            r = await client.get(url, headers=headers or {}, timeout=timeout)
+            r = await client.get(url, headers=headers or {}, timeout=per_try)
             if r.status_code not in _RETRY_STATUS or attempt == tries - 1:
                 return r
             await r.aclose()
@@ -1839,6 +1857,8 @@ async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
             last_exc = exc
         if attempt < tries - 1:
             await asyncio.sleep(0.25 * (2 ** attempt))
+    if r is None and last_exc is None:
+        raise asyncio.TimeoutError("ext_get_retry deadline exceeded before any attempt")
     if last_exc is not None:
         raise last_exc
     return r  # type: ignore[return-value]
@@ -1895,11 +1915,13 @@ async def forward_upstream(request: Request) -> Response:
     url = "http://localhost" + request.url.path
     if request.url.query:
         url += "?" + request.url.query
-    body = await request.body()
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("connection", "content-length", "host")}
     headers["Host"] = "localhost"
     try:
+        # request.body() 移入 try（P1-A4）：客户端断开时 body() 可能抛错，
+        # 原先在 try 之外会直接冒泡成 500。
+        body = await request.body()
         r = await client.request(request.method, url, headers=headers, content=body)
     except Exception as exc:
         _log.debug("forward_upstream failed", exc_info=True)
@@ -1926,15 +1948,16 @@ async def forward_upstream_streaming(request: Request) -> Response:
     url = "http://localhost" + request.url.path
     if request.url.query:
         url += "?" + request.url.query
-    body = await request.body()
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("connection", "content-length", "host")}
     headers["Host"] = "localhost"
     # 大文件读取不能受普通 120s 总超时限制：用极宽 read 超时，连接阶段保持短超时。
     stream_timeout = httpx.Timeout(connect=10.0, read=None, write=120.0, pool=10.0)
-    req = client.build_request(request.method, url, headers=headers, content=body,
-                               timeout=stream_timeout)
     try:
+        # request.body() 移入 try（P1-A4）：理由同 forward_upstream。
+        body = await request.body()
+        req = client.build_request(request.method, url, headers=headers, content=body,
+                                   timeout=stream_timeout)
         up = await client.send(req, stream=True)
     except Exception as exc:
         _log.debug("forward_upstream_streaming failed", exc_info=True)
@@ -3361,7 +3384,7 @@ async def mediadb_list(request: Request):
             if not catalog.standalone_available(scope):
                 # 用户显式启用的独立库不能因重启或一次路由探测失败而消失；
                 # 后台重建路由，当前先展示空海报卡片。
-                if catalog.routes_stale() and not catalog._refreshing:
+                if catalog.routes_stale(config.enabled_sources()) and not catalog._refreshing:
                     _schedule_routes_refresh()
             ps: list[str] = []
             try:
@@ -3425,7 +3448,9 @@ async def mediadb_list(request: Request):
             _log.warning("inject xlib libs failed: %s", exc)
         # <<< PRIVATE:CATVOD
 
-        # 6) 红果短剧伪媒体库（开关打开且已载入至少一条条目时展示；缺省关闭）
+        # 6) 红果剧场虚拟库（开关打开且已载入至少一条条目时展示；缺省关闭）
+        # kick_refresh 非阻塞：开且库空/过期时后台拉起内嵌引擎建库，关时停引擎。
+        hgdjmod.kick_refresh()
         if hgdj_enabled() and hgdjmod.total() > 0:
             ps = [q for q in hgdjmod.cached_posters(8)
                   if q.startswith("/online/")]
@@ -3864,8 +3889,16 @@ def _parse_cat_folder_guid(guid: str) -> tuple[str, str] | None:
         return None
     try:
         token = guid[len(_CAT_FOLDER_PREFIX):]
+        # P2-17：客户端 base64 的 genre 不做白名单/长度校验。先限 token
+        # 长度（防超大输入），解码后再限 cat/genre 长度与字符集。
+        if len(token) > 512:
+            return None
         token += "=" * (-len(token) % 4)
         cat, genre = base64.urlsafe_b64decode(token.encode()).decode().split("|", 1)
+        if len(cat) > 64 or len(genre) > 64:
+            return None
+        if not re.fullmatch(r"[\w\- ]+", cat) or not re.fullmatch(r"[\w\- ]+", genre):
+            return None
         return cat, genre
     except Exception:
         _log.debug("_parse_cat_folder_guid failed", exc_info=True)
@@ -4562,6 +4595,38 @@ async def item_list(request: Request):
             "top_dir": "", "dir": "", "total": total_n, "list": rows,
             "jump_list": None}})
 
+    # —— 红果短剧：剧/季 → 集墙（详情页选集；缺这支会落到官方后端
+    # 报「无法访问/异常」，库根列表正常也进不去）——
+    _hg_sg = hgdjmod.series_guid_of(aguid or "") or \
+        hgdjmod.series_guid_of(parent or "")
+    if _hg_sg and hgdj_enabled():
+        rec = await hgdjmod.series_detail(_hg_sg)
+        if rec is None:
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "mdb_name": hgdjmod.HGDJ_LIB_NAME, "mdb_category": "TV",
+                "top_dir": "", "dir": "", "total": 0, "list": [],
+                "jump_list": None}})
+        eps = rec.get("eps") or []
+        if not eps:
+            n = int(rec.get("episode_cnt") or 0)
+            eps = [{"name": f"第{i}集", "hgdj_ep": i}
+                   for i in range(1, n + 1)]
+        page = max(1, int(body.get("page") or body.get("page_index") or 1))
+        page_size = max(1, min(int(body.get("page_size") or 100), 500))
+        start = (page - 1) * page_size
+        rows = []
+        for e in eps[start:start + page_size]:
+            ep_no = int(e.get("hgdj_ep") or len(rows) + 1)
+            rows.append(hgdjmod.episode_card(
+                hgdjmod.episode_guid_of(_hg_sg, ep_no), _hg_sg, ep_no,
+                e.get("name") or f"第{ep_no}集"))
+        rows = clientmod.normalize_cards(rows, client)
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "mdb_name": rec.get("title") or hgdjmod.HGDJ_LIB_NAME,
+            "mdb_category": "TV",
+            "top_dir": "", "dir": "", "total": len(eps), "list": rows,
+            "jump_list": None}})
+
 
     # —— 二级分类库卡：子类文件夹 → 该子类的海报墙 ——
     cat_folder = _parse_cat_folder_guid(parent)
@@ -4610,7 +4675,17 @@ async def item_list(request: Request):
                     "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
                     "dir": "", "total": 0, "list": [], "jump_list": None}})
         if not catalog.standalone_available(sscope):
-            if catalog.routes_stale() and not catalog._refreshing:
+            _src = next((x for x in config.enabled_sources()
+                         if x.get("id") == sscope), None)
+            if _src is not None:
+                try:
+                    await asyncio.wait_for(
+                        catalog.ensure_source_routes(_src), timeout=20)
+                except Exception:
+                    _log.debug("ensure_source_routes failed: %s", sscope,
+                               exc_info=True)
+        if not catalog.standalone_available(sscope):
+            if catalog.routes_stale(config.enabled_sources()) and not catalog._refreshing:
                 asyncio.create_task(
                     catalog.refresh_routes(config.enabled_sources()))
             return JSONResponse({"code": 0, "msg": "", "data": {
@@ -4620,7 +4695,15 @@ async def item_list(request: Request):
         page_size = max(1, min(int(body.get("page_size") or 22), 100))
         offset = int(body["offset"]) if body.get("offset") is not None \
             else (page - 1) * page_size
-        briefs, total = await catalog.standalone_window(sscope, offset, page_size)
+        try:
+            briefs, total = await asyncio.wait_for(
+                asyncio.shield(catalog.standalone_window(
+                    sscope, offset, page_size)), timeout=12)
+        except (asyncio.TimeoutError, TimeoutError):
+            # 首屏有界等待：超时先回空墙结束骨架屏，后台继续翻页填缓存，
+            # 下次刷新命中（与分类库同策略）。
+            _log.debug("standalone window timeout: %s", sscope)
+            briefs, total = [], 0
         rows = []
         for b in briefs:
             row = inj.search_item(b)
@@ -4655,7 +4738,7 @@ async def item_list(request: Request):
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
                 "dir": "", "total": 0, "list": [], "jump_list": None}})
         # 路由表过期则后台重建（不阻塞）
-        if catalog.routes_stale() and not catalog._refreshing:
+        if catalog.routes_stale(config.enabled_sources()) and not catalog._refreshing:
             _managed_task(catalog.refresh_routes(config.enabled_sources()),
                           name=f"catalog-refresh:{ccat}")
         page = int(body.get("page") or body.get("p") or body.get("page_index")
@@ -4828,6 +4911,46 @@ async def _load_t4_detail(guid: str, request: Request):
 _IDJ_DETAIL_FUT: dict[str, "asyncio.Future"] = {}
 
 
+def _merge_idj_detail(guid: str, title: "providers.OnlineTitle") -> None:
+    """idj 详情只补本插件的真实分集，不丢聚合已有的其他源线路。
+
+    旧行为是 store.replace_t4_detail(guid, title)：把整条 brief 换成
+    单个插件的详情结果——聚合时其他插件找到的线路全被丢掉，详情只剩
+    1 条线。改成合并：保留旧 brief 里不属于本源的线路，只把本源的
+    占位线路换成详情的真实分集（按各集 play_from 归属判定，与线路
+    键的 provider:: 格式无关）。
+    """
+    import dataclasses
+    old = store.get_title_by_guid(guid)
+    provider = str(title.provider or "")
+    if not old or not provider:
+        store.replace_t4_detail(guid, title)
+        return
+    ep_fields = {f.name for f in dataclasses.fields(providers.Episode)}
+    merged: dict[str, list] = {}
+    for key, eps in (old.get("lines") or {}).items():
+        eps = eps or []
+        if eps and all(isinstance(e, dict)
+                       and str(e.get("play_from") or "") == provider
+                       for e in eps):
+            continue  # 本源的旧线路（占位分集），由详情结果替换
+        kept = []
+        for e in eps:
+            if not isinstance(e, dict):
+                continue
+            kw = {k: v for k, v in e.items() if k in ep_fields}
+            kw.setdefault("title", "")
+            kw.setdefault("url", "")
+            kw.setdefault("direct", False)
+            kept.append(providers.Episode(**kw))
+        if kept:
+            merged[str(key)] = kept
+    for lname, eps in (title.sources or {}).items():
+        merged[f"{provider}::{lname}"] = list(eps)
+    title.sources = merged
+    store.replace_t4_detail(guid, title)
+
+
 async def _load_idj_detail_once(guid: str) -> bool:
     """Lazily load the real episode list for an idj placeholder card."""
     brief = store.get_title_by_guid(guid)
@@ -4851,7 +4974,7 @@ async def _load_idj_detail_once(guid: str) -> bool:
             fallback_id=vid)
         if title is None or not title.sources:
             return False
-        store.replace_t4_detail(guid, title)
+        _merge_idj_detail(guid, title)
         return True
     except Exception:
         _log.debug("_load_idj_detail failed: guid=%s", guid, exc_info=True)
@@ -5176,9 +5299,29 @@ async def item_detail(guid: str, request: Request):
     if hgdj_enabled() and hgdjmod.is_hgdj_series(guid):
         if not _viewer_can_open_lib(request, hgdjmod.lib_guid()):
             return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
-        rec = await hgdjmod.series_detail(guid)
+        _hg_sg = hgdjmod.series_guid_of(guid) or guid
+        rec = await hgdjmod.series_detail(_hg_sg)
         if rec is None:
             return JSONResponse({"code": 0, "msg": "", "data": {}})
+        if guid.startswith("hgdj-season:"):
+            n_eps = len(rec.get("eps") or []) or int(
+                rec.get("episode_cnt") or 0)
+            data = inj._base_item(
+                guid=guid, type="Season", title="第 1 季",
+                tv_title=rec.get("title", ""), can_play=1,
+                season_number=1, number_of_seasons=1,
+                number_of_episodes=n_eps, local_number_of_episodes=n_eps,
+                parent_guid=_hg_sg, parent_title=rec.get("title", ""),
+                ancestor_guid=hgdjmod.lib_guid(),
+                ancestor_name=hgdjmod.HGDJ_LIB_NAME,
+                ancestor_category="TV",
+                poster=rec.get("pic_cms") or "",
+                posters=[rec["pic_cms"]] if rec.get("pic_cms") else [],
+                overview=rec.get("overview", ""), logic_type=0)
+            data["play_item_guid"] = hgdjmod.episode_guid_of(_hg_sg, 1)
+            data["play_error"] = ""
+            return JSONResponse({"code": 0, "msg": "",
+                                 "data": clientmod.normalize_detail(data, client)})
         covers = [rec.get("pic_cms") or ""] if rec.get("pic_cms") else []
         n = len(rec.get("eps") or [])
         if n == 0:
@@ -5195,10 +5338,14 @@ async def item_detail(guid: str, request: Request):
             poster=covers[0] if covers else "", posters=covers,
             overview=rec.get("overview", ""),
             release_date="", air_date="", logic_type=0)
-        data["play_item_guid"] = guid
+        data["play_item_guid"] = hgdjmod.episode_guid_of(guid, 1) if n else guid
         data["play_error"] = ""
         data["poster_type"] = 0
+        data["media_guid"] = hgdjmod.media_guid_of(guid, 1) if n else ""
         data["video_guid"] = hgdjmod.media_guid_of(guid, 1) if n else ""
+        data["genres"] = rec.get("tags") or []
+        data["backdrops"] = covers[0] if covers else ""
+        _apply_marks(data)
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(data, client)})
     if hgdj_enabled() and hgdjmod.is_hgdj_episode(guid):

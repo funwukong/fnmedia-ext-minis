@@ -110,10 +110,9 @@ class PansouContractTests(_PansouBase):
         # 搜索钩子已接通用户提供的自托管实例（行为见
         # tests/test_pansou_search.py，本文件 _pansou_run 测试默认
         # 把搜索打桩为空以保持离线）。
-        # 2026-11-13：地址改为可配置（pansou_url），默认仍是该实例 ——
-        # 该实例已不可达，用户可在管理台「网盘登录」换成自己的。
-        self.assertEqual(pansou._pansou_base_url(),
-                         "https://bus.wulii.eu.cc")
+        # 2026-12-12：默认地址留空，不把搜索词发给第三方实例；
+        # 用户在管理台「网盘登录」填自己的实例后才提供网盘搜索线。
+        self.assertEqual(pansou._DEFAULT_PANSOU_URL, "")
 
 
 class PansouArmTests(_PansouBase):

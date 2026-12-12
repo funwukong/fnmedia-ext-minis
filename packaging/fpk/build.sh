@@ -29,12 +29,6 @@ mkdir -p "${STAGE}/app/repo" "${STAGE}/app/ui"
 # 暂存（--stage-only，冒烟用）保留 tests/：冒烟要在暂存树里跑 pytest 子集；
 # 正式打包时排除 tests/，测试不进分发包（但无条件排除会让暂存树里没有
 # tests/，冒烟 pytest 直接失败）。
-if [ "${STAGE_ONLY}" -eq 1 ]; then
-  TESTS_EXCLUDE=()
-else
-  TESTS_EXCLUDE=(--exclude='tests/')
-fi
-
 # 默认使用仓库内纯 Python 打包器，避免外部 fnpack 下载端点失效；
 # 传入 --fnpack 或 FNPACK 时仍保留原生 fnpack 流程。
 USE_PY_FPK=0
@@ -42,24 +36,35 @@ if [ -z "${FNPACK:-}" ] && [ -z "${FNPACK_BIN}" ] && [ -f "${PY_FPKPACK}" ]; the
   USE_PY_FPK=1
 fi
 
+# 打包 allowlist：只进运行时需要的顶层条目，仓库里新增文件/目录默认
+# 不进分发包（防 output/、个人文件等误打包）。新增运行时目录时在此登记。
+# tests/ 仅 --stage-only 冒烟时进暂存树。
+ALLOW_INCLUDES=(
+  --include='/proxy/***' --include='/spider-runner/***'
+  --include='/deploy/***' --include='/packaging/***' --include='/tools/***'
+  --include='/VERSION' --include='/LICENSE' --include='/README.md'
+  --include='/CHANGELOG.md' --include='/requirements.txt'
+  --include='/requirements.lock' --include='/pyproject.toml'
+  --include='/声明.md'
+)
+if [ "${STAGE_ONLY}" -eq 1 ]; then
+  ALLOW_INCLUDES+=(--include='/tests/***')
+fi
 rsync -a --delete \
   --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \
   --exclude='.git/' --exclude='dist/' --exclude='logs/' \
-  "${TESTS_EXCLUDE[@]}" \
   --exclude='.tools/' --exclude='.pytest_cache/' \
   --exclude='.coverage' --exclude='.coverage.*' --exclude='htmlcov/' \
   --exclude='.mypy_cache/' --exclude='.ruff_cache/' \
   --exclude='state/' --exclude='packaging/fpk/.build/' \
   --exclude='.release/' --exclude='*.fpk' --exclude='.DS_Store' \
-  --exclude='/FORUM_POST.md' \
-  --exclude='/FORUM_POST_CHANGELOG.md' \
-  --exclude='/FORUM_RELEASE_*.md' \
-  --exclude='/RELEASING.md' \
   --exclude='*.apk' \
   --exclude='C:Users*' \
   --exclude='C?Users*' \
   --exclude='*AppDataLocalTemp*' \
   --exclude='pytest-of-*' \
+  "${ALLOW_INCLUDES[@]}" \
+  --exclude='*' \
   "${REPO_ROOT}/" "${STAGE}/app/repo/"
 
 # FPK no longer ships the removed CSP/JVM or Android runner. Keep the

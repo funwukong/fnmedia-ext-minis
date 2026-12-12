@@ -102,15 +102,34 @@ def _lookup(token: str) -> dict | None:
         return None
 
 
-def _result(u: dict | None, token: str) -> dict:
+def _cache_key(token: str) -> str:
+    """缓存键 = token 的 SHA-256（P1-A11）：明文 token 不再作字典键
+    长期驻留内存；查库仍用原文 token，键只用于缓存索引。"""
+    import hashlib
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _result(u: dict | None) -> dict:
+    # 返回字典不再带 token 字段（P1-A11）：调用方已有原文 token，
+    # 不必经 resolve 回传一份，免得 token 在调用链里多处驻留。
     if not u:
-        return {"known": False, "guid": "", "name": "", "is_admin": False, "token": token}
+        return {"known": False, "guid": "", "name": "", "is_admin": False}
     return {"known": True, "guid": u["guid"], "name": u["name"],
-            "is_admin": u["is_admin"], "token": token}
+            "is_admin": u["is_admin"]}
+
+
+def _prune_expired(now: float) -> None:
+    """清理过期缓存条目（P1-A11）：原先过期条目只在超 2000 条时才
+    淘汰最旧一半，长期挂机下过期 token 仍驻留内存。每次 resolve
+    写缓存时顺带清理已过期条目（TTL 30s/10s，扫描成本可忽略）。"""
+    expired = [k for k, (ts, u) in _cache.items()
+               if now - ts >= (_TTL if u else _NEG_TTL)]
+    for k in expired:
+        _cache.pop(k, None)
 
 
 def resolve(request) -> dict:
-    """返回当前账号：{known, guid, name, is_admin, token}。
+    """返回当前账号：{known, guid, name, is_admin}。
 
     known=False 表示识别不了（本地/异常），调用方按默认策略处理。
 
@@ -126,28 +145,44 @@ def resolve(request) -> dict:
     """
     token = token_from_request(request)
     if not token:
-        return {"known": False, "guid": "", "name": "", "is_admin": False, "token": ""}
+        return {"known": False, "guid": "", "name": "", "is_admin": False}
     now = time.time()
-    hit = _cache.get(token)
+    key = _cache_key(token)
+    hit = _cache.get(key)
     if hit and now - hit[0] < (TTL_VALID if hit[1] else _NEG_TTL):
-        return _result(hit[1], token)
+        return _result(hit[1])
     u = _lookup(token)
     write_now = time.time()
     with _lock:
-        cur = _cache.get(token)
+        cur = _cache.get(key)
         if cur and write_now - cur[0] < (TTL_VALID if cur[1] else _NEG_TTL):
             # 并发请求已写入更新鲜的缓存：用它，别覆盖
             u = cur[1]
         else:
-            _cache[token] = (write_now, u)
+            _cache[key] = (write_now, u)
+            _prune_expired(write_now)
             if len(_cache) > 2000:
                 # 简单淘汰最旧的一半
                 for k in sorted(_cache, key=lambda x: _cache[x][0])[:1000]:
                     _cache.pop(k, None)
-    return _result(u, token)
+    return _result(u)
 
 
 TTL_VALID = _TTL
+
+
+def identity_health() -> dict:
+    """身份识别健康状态（P1-A5）：供管理页/status 显性告警。
+    DB 路径变更或权限问题时身份识别失败，虚拟库按 fail-open 默认
+    全部可见——静默放开。返回 db_ok（能否读到官方用户库）与
+    known_users（已识别账号数），调用方据此告警。"""
+    d = _db_dir()
+    if not d:
+        return {"db_ok": False, "known_users": 0,
+                "reason": "未找到官方用户库（trimmedia.db），身份识别不可用"}
+    # list_users() 内部已兜底（失败返回 []），这里不再重复 try/except。
+    users = list_users()
+    return {"db_ok": True, "known_users": len(users), "reason": ""}
 
 
 def list_users() -> list[dict]:

@@ -167,9 +167,10 @@ class NonT4SearchBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 9.0)
         self.assertTrue(cancelled.is_set())
 
-    # ---------- 退化路径：search_all(budget=None) 仍等全部完成 ----------
+    # ---------- 无预算时用 5.0 秒默认兜底，不再无限等全部源 ----------
 
-    async def test_no_budget_path_still_waits_for_all(self):
+    async def test_no_budget_uses_default_budget(self):
+        # 慢源 0.5 秒 < 默认 5 秒，仍能拿全结果；慢源超过 5 秒才会被截断。
         def titles(n):
             return [providers.OnlineTitle(
                 provider="t", vod_id=f"v{i}", title=f"片{i}",

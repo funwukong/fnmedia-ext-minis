@@ -114,6 +114,11 @@ DEFAULT_SOURCES: list[dict] = [
     {"id": "xinlang", "name": "新狼资源", "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/at/json", "enabled": True},
     {"id": "dytt", "name": "电影天堂", "api": "https://caiji.dyttzyapi.com/api.php/provide/vod/at/json", "enabled": True},
     {"id": "s360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod/at/json", "enabled": False},
+    # 红果短剧：内嵌引擎的 MacCMS 兼容层（官方路线），独立成库；
+    # 引擎未启动时该源取数为空，不影响其它源。
+    {"id": "hongguo", "name": "红果剧场",
+     "api": "http://127.0.0.1:18821/s/hongguo_web/provide/vod/at/json",
+     "enabled": True, "standalone": True, "builtin": True},
 ]
 # >>> PRIVATE:DDUO
 # 非标准源：多多影视，自研 JSON+WASM 解码，不是苹果CMS。默认关闭，在管理页勾选
@@ -235,6 +240,11 @@ class Episode:
     # <<< PRIVATE:DRPY
     # idj1 插件：播放前由 Node sidecar 的 idj 宿主解析真实流
     idj: bool = False
+    # idj1 剧集 id：上游 play() 契约里 id=剧集 id、episodeId=分集 id
+    #（iDuanJu iOS PluginProviders.swift:690、Android PluginVideo.kt:308
+    # 均传 id=seriesId）。旧实现把分集 id 同时当 id 传，部分插件
+    #（如只读 id 的帝果）会拿错剧集而解不出流；此处由 _idj_map_* 填入。
+    series_id: str = ""
 
 
 @dataclass
@@ -1127,12 +1137,19 @@ async def drpy_search_source(client, source: dict,
     import drpy
     try:
         site = _drpy_site(source)
-        fut = asyncio.to_thread(drpy.search, site, keyword, False, 1)
+        fut = asyncio.ensure_future(netutil.run_blocking_source(drpy.search, site, keyword, False, 1))
         # 与爬虫搜索同一上限：8s 内无结果即放弃（shield：超时只断开等待，
         # 不取消底层的 to_thread 任务本身）。
         lst = await asyncio.wait_for(asyncio.shield(fut), timeout=8)
-    except Exception:
+    except Exception as exc:
         _log.debug("drpy_search_source failed: source=%s", source, exc_info=True)
+        try:
+            from fnlog import warn_sampled
+            warn_sampled(_log, "drpy_search_failed",
+                         "drpy 源搜索失败（降级跳过）: %s: %s",
+                         type(exc).__name__, exc)
+        except Exception:
+            _log.debug("warn_sampled failed", exc_info=True)
         return []
     out = []
     for v in lst:
@@ -1158,7 +1175,7 @@ def _idj_map_item(source: dict, row: dict) -> "OnlineTitle | None":
                "content_key": vid, "loaded_at": 0}
     placeholder = Episode(
         title=title, url=vid, direct=False, idj=True,
-        play_from=source.get("id", "idj"),
+        play_from=source.get("id", "idj"), series_id=vid,
         episode_key=_idj_ep_key(source, "", vid, 0))
     return OnlineTitle(
         provider=source.get("id", "idj"), vod_id=vid, title=title,
@@ -1197,7 +1214,7 @@ def _idj_map_detail(source: dict, row: dict,
             eps.append(Episode(
                 title=str(ep.get("name") or f"第{len(eps) + 1}集").strip(),
                 url=eid, direct=True, idj=True,
-                play_from=source.get("id", "idj"),
+                play_from=source.get("id", "idj"), series_id=vid,
                 episode_key=_idj_ep_key(source, name, eid, j)))
         if eps:
             label = name
@@ -1234,7 +1251,7 @@ def _idj_home_cache_key(source: dict) -> str:
 
 async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
     import idj as _idjmod
-    fut = asyncio.ensure_future(asyncio.to_thread(_idjmod.home, source))
+    fut = asyncio.ensure_future(netutil.run_blocking_source(_idjmod.home, source))
     res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
     return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
@@ -1316,17 +1333,46 @@ async def idj_home_quick(source: dict, limit: int = 200,
 async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTitle]:
     import idj as _idjmod
     try:
-        fut = asyncio.to_thread(_idjmod.search, source, keyword, 1)
+        # sidecar 内超时 8 秒（不是默认 45 秒）：asyncio 取消只取消等待方，
+        # 线程仍占串行锁；给 sidecar 本身设限，卡死的插件搜索最多堵 8 秒。
+        fut = asyncio.ensure_future(netutil.run_blocking_source(_idjmod.search, source, keyword, 1, 8.0))
         res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
-    except Exception:
+    except Exception as exc:
         _log.debug("idj_search_source failed: source=%s", source.get("id"),
                    exc_info=True)
+        try:
+            from fnlog import warn_sampled
+            warn_sampled(_log, "idj_search_failed",
+                         "idj 插件搜索失败（降级跳过）: %s: %s",
+                         type(exc).__name__, exc)
+        except Exception:
+            _log.debug("warn_sampled failed", exc_info=True)
         return []
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
     return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
 
 
+# 每轮聚合搜索最多提交的 idj 插件数。sidecar 串行 + 5 秒预算下，
+# 超过这个数的提交只会排队堵锁、回不来还拖后续播放/详情。
+_IDJ_SEARCH_CAP = 10
+_idj_search_cursor = 0
 
+
+def _select_idj_for_search(idj_srcs: list[dict]) -> list[dict]:
+    """按健康排序后取一个轮转窗口（窗口逐轮推进，覆盖全部插件）。"""
+    global _idj_search_cursor
+    try:
+        import idj as _idjmod
+        ordered = sorted(
+            idj_srcs,
+            key=lambda s: _idjmod.health_rank(str(s.get("_script_key") or "")))
+    except (ImportError, OSError, RuntimeError, ValueError):
+        _log.debug("_select_idj_for_search health sort failed", exc_info=True)
+        ordered = list(idj_srcs)
+    n = len(ordered)
+    start = _idj_search_cursor % n
+    _idj_search_cursor = start + _IDJ_SEARCH_CAP
+    return [ordered[(start + i) % n] for i in range(_IDJ_SEARCH_CAP)]
 
 
 async def search_all(keyword: str, sources=None,
@@ -1340,7 +1386,8 @@ async def search_all(keyword: str, sources=None,
 
     timeout/soft_timeout/budget：三者任一给出即为总预算（秒），到点返回已
     拿到的部分结果，未完成的源取消（不因单个慢源而整块超时清空）。
-    为 None 时等全部完成。T4 与普通源交错排队、最多 8 路并发，避免 T4 源
+    三者全为 None 时默认 5.0 秒兜底（2A/P1-D4），不再等全部源完成；
+    调用方显式传参仍优先。T4 与普通源交错排队、最多 8 路并发，避免 T4 源
     排在所有慢 CMS 后面。sources=[] 保持空列表，不恢复默认源。
 
     visible：可选回调 ``OnlineTitle -> bool``，早返回阈值按它判为可见的
@@ -1353,21 +1400,43 @@ async def search_all(keyword: str, sources=None,
     from itertools import zip_longest
     sources = DEFAULT_SOURCES if sources is None else sources
     enabled = [s for s in sources if s.get("enabled")]
+    # idj 插件全挤一个串行 sidecar：42 个一起提交只会排队堵锁（取消的
+    # 线程仍会依次跑完），预算内真正能回的只有前几个。每轮限量轮转
+    # （健康且快的排前面，窗口逐轮推进，人人有机会），其余本轮不提交。
+    # 不动总预算/早返回/竞速，只改 idj 的提交方式。
+    idj_srcs = [s for s in enabled if s.get("kind") == "idj"]
+    if len(idj_srcs) > _IDJ_SEARCH_CAP:
+        idj_srcs = _select_idj_for_search(idj_srcs)
+        keep = {id(s) for s in idj_srcs}
+        enabled = [s for s in enabled
+                   if s.get("kind") != "idj" or id(s) in keep]
     # T4 源不排在所有普通源后面：T4/普通交错，最多 8 路并发。
     # PanSou 不进全局搜索（仅播放菜单手动线）。
+    # idj 排在 legacy 最前：任务先创建、先占 sidecar 队列，不被 CMS 挤后。
     remote = [s for s in enabled if s.get("kind") == "t4"]
-    legacy = [s for s in enabled if s.get("kind") != "t4"]
+    legacy = idj_srcs + [s for s in enabled
+                         if s.get("kind") not in ("t4", "idj")]
     scheduled = [s for pair in zip_longest(remote, legacy)
                  for s in pair if s is not None]
     if budget is None:
         budget = soft_timeout if soft_timeout is not None else timeout
+    if budget is None:
+        # 2A/P1-D4：无显式预算时默认 5.0 秒兜底，不再等全部源完成。
+        # 最慢源（CMS 12s / 爬虫 25s 单源超时）不再拖死全局搜索；
+        # 调用方显式传参（budget/timeout/soft_timeout）仍优先。
+        budget = 5.0
     sem = asyncio.Semaphore(8)
+    # idj 用独立信号量（2 路）：它们等的是串行 sidecar，不该占 CMS 的
+    # 8 路并发名额；反过来 CMS 也不该把 idj 挤到预算耗尽才轮到。
+    # 等信号量期间被取消的 idj 任务不会真正提交 sidecar，不堵锁；
+    # 已提交的僵尸调用最多 2 个、每个 sidecar 内限时 8 秒。
+    idj_sem = asyncio.Semaphore(2)
 
     async def _one(source):
         started = time.monotonic()
         sid = str(source.get("id") or "unknown")
         try:
-            async with sem:
+            async with (idj_sem if source.get("kind") == "idj" else sem):
                 rows = await _dispatch_search(client, source, keyword)
             record_search_metric(sid, status="success", duration_ms=(time.monotonic()-started)*1000,
                                  result_count=len(rows) if isinstance(rows, list) else 0)
@@ -1395,6 +1464,8 @@ async def search_all(keyword: str, sources=None,
             # （search_source 内）与并发/交错调度。
             # early_* 由调用方覆盖（二级目录冷片绑定传 0.4s/15 条，让最快源
             # ~0.5s 即收手）；不传时保持旧默认 0.8s/25 条，其他调用方行为不变。
+            _caller_early = early_min_wait is not None \
+                or early_min_results is not None
             if early_min_results is None:
                 early_min_results = 25
             if early_min_wait is None:
@@ -1402,6 +1473,15 @@ async def search_all(keyword: str, sources=None,
             loop = asyncio.get_running_loop()
             deadline = loop.time() + float(budget)
             early_gate = loop.time() + min(early_min_wait, float(budget))
+            # idj 早返回门（仅默认参数时）：CMS 快源凑满 25 条时 idj 往往
+            # 还没轮到 sidecar，早返回会把 idj 线路整批取消。给 idj 一个
+            # 有界窗口（最多 2 秒，任一 idj 回来即放行）；调用方显式传
+            # early_* 时尊重调用方，不加门。
+            idj_task_ids = {id(t) for s, t in zip(scheduled, tasks)
+                            if s.get("kind") == "idj"}
+            idj_gate = loop.time() + min(2.0, float(budget)) \
+                if idj_task_ids and not _caller_early else 0.0
+            idj_done = 0
             pending = set(tasks)
             results = []
             seen_ids = set()
@@ -1413,6 +1493,8 @@ async def search_all(keyword: str, sources=None,
                     pending, timeout=min(0.25, deadline - loop.time()),
                     return_when=asyncio.FIRST_COMPLETED)
                 for t in done:
+                    if id(t) in idj_task_ids:
+                        idj_done += 1
                     if not t.cancelled() and t.exception() is None:
                         r = t.result()
                         if isinstance(r, list):
@@ -1430,7 +1512,8 @@ async def search_all(keyword: str, sources=None,
                     total = visible_total
                 else:
                     total = sum(len(x) for x in results if isinstance(x, list))
-                if loop.time() >= early_gate and total >= early_min_results:
+                if loop.time() >= early_gate and total >= early_min_results \
+                        and (not idj_gate or idj_done or loop.time() >= idj_gate):
                     break
             for t in pending:
                 t.cancel()

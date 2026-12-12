@@ -70,8 +70,9 @@ def test_adult_keywords_expanded():
         assert kw in catalog._ADULT_KW
     for kw in NOT_ADDED_KW:
         assert kw not in catalog._ADULT_KW
-    # 红线表绝不触碰。
-    assert catalog._REDLINE_KW == ("萝莉", "童贞", "换脸")
+    # 红线表：只许扩围、不许缩减。2026-12-05 按 P1-C3 补齐非自愿类
+    # （迷奸/强奸/偷拍），与注释“换脸/迷奸/强奸/偷拍”对齐。
+    assert catalog._REDLINE_KW == ("萝莉", "童贞", "换脸", "迷奸", "强奸", "偷拍")
 
 
 def test_before_after_table(monkeypatch):

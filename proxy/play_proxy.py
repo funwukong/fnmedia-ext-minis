@@ -62,14 +62,17 @@ async def _stream_list_impl(guid: str, request: Request):
             return JSONResponse({"code": 0, "msg": "", "data": xsl})
     # <<< PRIVATE:CATVOD
     # 红果短剧 episode 线路：直链 play_link，cloud_storage_info 直连类型
-    if hgdj_enabled() and hgdjmod.is_hgdj_episode(guid):
+    if hgdj_enabled() and hgdjmod.series_guid_of(guid):
         if not _viewer_ctx(request).can_open_lib(hgdjmod.lib_guid()):
+            hgdjmod.record_play(False, f"stream/list 被库权限拦下 guid={guid}")
             return _denied_lib_response()
-        try:
-            sg, ep = guid[len("hgdj-ep:"):].rsplit(":", 1)
-            ep = int(ep)
-        except ValueError:
-            return await forward_upstream(request)
+        sg = hgdjmod.series_guid_of(guid)
+        ep = 1
+        if guid.startswith("hgdj-ep:"):
+            try:
+                ep = int(guid.rsplit(":", 1)[1])
+            except ValueError:
+                ep = 1
         rec = await hgdjmod.series_detail(sg)
         if rec is None:
             return JSONResponse({"code": 0, "msg": "", "data": {}})
@@ -77,7 +80,7 @@ async def _stream_list_impl(guid: str, request: Request):
         e = next((x for x in eps if int(x.get("hgdj_ep", 0)) == ep), None)
         ep_title = (e.get("name") if e else f"第{ep}集") or f"第{ep}集"
         headers = {k.lower(): v for k, v in request.headers.items()}
-        sl = hgdjmod.synth_stream(guid, rec | {"hgdj_ep": ep}, headers)
+        sl = hgdjmod.synth_stream(sg, rec | {"hgdj_ep": ep}, headers)
         quals = _qualities(None) if False else []
         if quals:
             sl["video_streams"][0]["resolution_type"] = quals[0]["resolution"]
@@ -359,7 +362,13 @@ def _mark_lib_keys(guid: str) -> list:
 
 
 def _mark_extra(guid: str) -> dict:
-    from app import _mark_lib_keys, _online_card_meta, inj, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import _mark_lib_keys, _online_card_meta, hgdj_enabled, hgdjmod, inj, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    if hgdj_enabled() and hgdjmod.series_guid_of(guid):
+        sg = hgdjmod.series_guid_of(guid)
+        rec = hgdjmod.cached_rec(sg) or {}
+        return {"title": rec.get("title", ""), "type": "TV",
+                "poster": rec.get("pic_cms", ""), "year": "",
+                "remarks": "", "libs": ["hgdj"]}
     meta = _online_card_meta(guid) or {}
     # 集节点收藏：用所属剧集的标题/海报当收藏元信息，否则收藏夹里只有 guid。
     if not meta.get("title"):
@@ -701,19 +710,29 @@ async def play_info(request: Request):
             _log.debug("play info preheat failed: %s", type(exc).__name__)
 
     # 红果短剧 episode 播放信息：直链 play_link，MP4 wrapper
-    if hgdj_enabled() and hgdjmod.is_hgdj_episode(guid):
+    if hgdj_enabled() and hgdjmod.series_guid_of(guid):
         if not _viewer_ctx(request).can_open_lib(hgdjmod.lib_guid()):
+            hgdjmod.record_play(False, f"play/info 被库权限拦下 guid={guid}")
             return _denied_lib_response()
-        try:
-            sg, ep = guid[len("hgdj-ep:"):].rsplit(":", 1)
-            ep = int(ep)
-        except ValueError:
-            return await forward_upstream(request)
+        sg = hgdjmod.series_guid_of(guid)
+        ep = 1
+        if guid.startswith("hgdj-ep:"):
+            try:
+                ep = int(guid.rsplit(":", 1)[1])
+            except ValueError:
+                ep = 1
         rec = await hgdjmod.series_detail(sg)
         if rec is None:
             return JSONResponse({"code": 0, "msg": "", "data": {}})
         headers = {k.lower(): v for k, v in request.headers.items()}
-        info = hgdjmod.synth_play(guid, rec | {"hgdj_ep": ep}, headers)
+        info = hgdjmod.synth_play(sg, rec | {"hgdj_ep": ep}, headers)
+        try:
+            info["ts"] = history.position(
+                hgdjmod.episode_guid_of(sg, ep), sg,
+                is_first=(ep == 1))
+        except Exception:
+            _log.debug("hgdj resume ts failed", exc_info=True)
+            info["ts"] = 0
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(info, client)})
 
@@ -1075,6 +1094,24 @@ async def stream_post(request: Request):
     import json
     body = json.loads(await request.body() or b"{}")
     mg = body.get("media_guid", "")
+    # 红果 media_guid 不在 store：不接会透传官方报「没有访问权限」。
+    from app import hgdj_enabled as _hg_on, hgdjmod as _hgmod  # noqa: E402
+    if _hg_on() and _hgmod.is_hgdj_media_guid(mg):
+        _sg, _ep = _hgmod.parse_hgdj_mg(mg) or ("", 1)
+        _rec = await _hgmod.series_detail(_sg) if _sg else None
+        if _rec:
+            _headers = {k.lower(): v for k, v in request.headers.items()}
+            _sl = _hgmod.synth_stream(_sg, _rec | {"hgdj_ep": _ep}, _headers)
+            _hgmod.record_play(True, f"stream 已回直链 ep={_ep}")
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "file_stream": _sl["files"][0],
+                "video_stream": _sl["video_streams"][0],
+                "audio_streams": [], "subtitle_streams": [],
+                "qualities": _sl["qualities"],
+                "cloud_storage_info": _sl["cloud_storage_info"],
+                "play_link": _sl["play_link"]}})
+        _hgmod.record_play(False, f"stream 查不到剧 mg={mg}")
+        return JSONResponse({"code": 0, "msg": "", "data": {}})
     # >>> PRIVATE:CATVOD
     # 小雅 media_guid 不在 store：直接用其播放负载，避免透传官方导致“文件不存在”。
     if _xlib_on():
@@ -1429,25 +1466,34 @@ async def play_play(request: Request):
         "not_supported_resolution": "", "supported_highest_resolution": ""}})
 
 
-@play_router.get(f"{ONLINE_PREFIX}/hgdj/{{series_guid}}.mp4")
+@play_router.api_route(f"{ONLINE_PREFIX}/hgdj/{{series_guid}}.mp4",
+                       methods=["GET", "HEAD"])
 async def hgdj_media_proxy(series_guid: str, request: Request):
     """代理 HGDJ companion 播放流：GET /api/play/<sid>/<ep>，透传 Range。
 
     注意：app 底层还有一个 /{mg} 通配符路由，会优先拦截以 "/" 开头的任意 mg。
     这里显式用 /hgdj/{series_guid}.mp4，与 play_link 生成的一致。
     """
-    from app import _denied_lib_response, _viewer_ctx, hgdjmod  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    # P0-3：红果库打不开时不代理播放流，直接 -6（403）。
-    if not _viewer_ctx(request).can_open_lib(hgdjmod.lib_guid()):
-        return _denied_lib_response(status_code=403)
+    from app import hgdjmod  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    # 媒体流是能力 URL（剧 guid 不可猜），权限已在 play/info 把关；
+    # 播放器取流请求常不带可识别身份，在这里再查库权限会误杀
+    # （详情能进、点播报「没有访问权限」）。与其它 direct 代理一致放行。
     try:
         ep = int(request.query_params.get("ep", "1"))
     except ValueError:
         ep = 1
+    req_headers = dict(request.headers)
+    if request.method == "HEAD":
+        req_headers["range"] = "bytes=0-0"
     status, headers_out, gen = await hgdjmod.proxy_media(series_guid, ep,
-                                                          dict(request.headers))
+                                                          req_headers)
     if gen is None:
+        hgdjmod.record_play(False, f"播放代理无流：HTTP {status} ep={ep}")
         return Response("not found", status_code=status or 502)
+    if request.method == "HEAD":
+        await gen.aclose()
+        return Response(status_code=status, media_type="video/mp4",
+                        headers=headers_out)
     return StreamingResponse(gen, status_code=status, media_type="video/mp4",
                              headers=headers_out)
 
@@ -2247,12 +2293,19 @@ async def _resolve_dduo_with_fallback(picked: dict, request: Request) -> None:
     if not picked or not picked.get("xsrc"):
         return
     if await _resolve_dduo(picked, request):
+        picked.pop("resolve_error", None)
+        picked.pop("resolve_error_code", None)
+        picked.pop("resolve_error_msg", None)
         return
     # 枚举该集其它多多线路，逐个尝试解码，第一个成功的替换进来
     og = picked.get("online_guid", "")
     idx = int(picked.get("index", 0) or 0)
     brief = store.get_title_by_guid(og) if og else None
     if not brief:
+        # 无同集其它线路可试：本线解码失败即定论，不占位转圈（2A/P1-D3）。
+        picked["resolve_error"] = True
+        picked["resolve_error_code"] = "dduo_resolve_failed"
+        picked["resolve_error_msg"] = "多多线路解码失败：未得到可播地址"
         return
     cur_line = picked.get("line")
     for ln, eps in (brief.get("lines") or {}).items():
@@ -2269,7 +2322,15 @@ async def _resolve_dduo_with_fallback(picked: dict, request: Request) -> None:
                 "url": cand["url"], "line": ln,
                 "play_from": cand["play_from"], "m3u8": cand["m3u8"]})
             picked["xsrc"] = False
+            picked.pop("resolve_error", None)
+            picked.pop("resolve_error_code", None)
+            picked.pop("resolve_error_msg", None)
             return
+    # 全部线路均解码失败：定论，不占位转圈（2A/P1-D3）。
+    if picked.get("xsrc"):
+        picked["resolve_error"] = True
+        picked["resolve_error_code"] = "dduo_resolve_failed"
+        picked["resolve_error_msg"] = "多多线路解码失败：全部线路均无法解析"
 # <<< PRIVATE:DDUO
 
 
@@ -2312,13 +2373,20 @@ def _drpy_source_for(picked: dict) -> dict | None:
 
 
 async def _resolve_drpy(picked: dict) -> bool:
-    """drpyS JS 爬虫：用 Node sidecar 的 playerContent 解析真实播放地址。"""
+    """drpyS JS 爬虫：用 Node sidecar 的 playerContent 解析真实播放地址。
+    失败时写入 resolve_error（2A/P1-D3），供 hls_main 直接返 502 而非占位转圈。"""
     from app import _drpy_source_for, providers  # noqa: E402 延迟导入：避免与 app.py 循环导入
     vid = picked.get("url", "")
     if not vid:
+        picked["resolve_error"] = True
+        picked["resolve_error_code"] = "drpy_episode_missing"
+        picked["resolve_error_msg"] = "drpy 播放失败：剧集标识为空"
         return False
     source = _drpy_source_for(picked)
     if not source:
+        picked["resolve_error"] = True
+        picked["resolve_error_code"] = "drpy_source_missing"
+        picked["resolve_error_msg"] = "drpy 播放失败：源不存在或已停用"
         return False
     try:
         import drpy
@@ -2328,9 +2396,15 @@ async def _resolve_drpy(picked: dict) -> bool:
         res = await asyncio.to_thread(drpy.play, site, flag, vid)
         url = (res or {}).get("url", "")
         if not url:
+            picked["resolve_error"] = True
+            picked["resolve_error_code"] = "drpy_empty_result"
+            picked["resolve_error_msg"] = "drpy 播放失败：未返回有效播放地址"
             return False
         picked["url"] = url
         picked["drpy"] = False
+        picked.pop("resolve_error", None)
+        picked.pop("resolve_error_code", None)
+        picked.pop("resolve_error_msg", None)
         h = res.get("header")
         headers = json.loads(h) if isinstance(h, str) and h else (h or {})
         picked["headers"] = headers or {"User-Agent": "Mozilla/5.0"}
@@ -2338,7 +2412,10 @@ async def _resolve_drpy(picked: dict) -> bool:
         picked["m3u8"] = path.endswith(".m3u8")
         # JS 解出的多为 CDN 直链/m3u8，走正常直链/HLS 代理（不像小雅必须客户端直连）
         return True
-    except Exception:
+    except Exception as exc:
+        picked["resolve_error"] = True
+        picked["resolve_error_code"] = "drpy_play_exception"
+        picked["resolve_error_msg"] = f"drpy 播放解析失败：{type(exc).__name__}: {exc}"
         _log.debug("_resolve_drpy failed", exc_info=True)
         return False
 # <<< PRIVATE:DRPY
@@ -2353,7 +2430,7 @@ def _idj_source_for(picked: dict) -> dict | None:
                  if s.get("kind") == "idj" and s.get("id") == sid), None)
 
 
-async def _resolve_idj(picked: dict) -> bool:
+async def _resolve_idj(picked: dict, timeout: float | None = None) -> bool:
     vid = picked.get("url", "")
     source = _idj_source_for(picked)
     if not vid:
@@ -2369,7 +2446,9 @@ async def _resolve_idj(picked: dict) -> bool:
     try:
         import idj as _idjmod
         flag = str(picked.get("line") or picked.get("play_from") or "").strip()
-        res = await asyncio.to_thread(_idjmod.play, source, vid, flag)
+        res = await asyncio.to_thread(
+            _idjmod.play, source, vid, flag,
+            str(picked.get("series_id") or ""), timeout)
         streams = res.get("streams") if isinstance(res, dict) else res
         if not isinstance(streams, list):
             streams = [streams] if isinstance(streams, dict) else []
@@ -2392,8 +2471,12 @@ async def _resolve_idj(picked: dict) -> bool:
             picked.pop("resolve_error", None)
             picked.pop("resolve_error_code", None)
             picked.pop("resolve_error_msg", None)
+            # 插件返回的流请求头原样带给代理取流：旧实现只留 UA/Referer/
+            # Origin，带 Cookie/Authorization 的防盗链流会被代理以裸请求
+            # 抓到 403。白名单仍只放媒体请求头，不放其他杂项。
             picked["headers"] = {k: v for k, v in (stream.get("headers") or {}).items()
-                                  if str(k).lower() in {"user-agent", "referer", "origin"}}
+                                  if str(k).lower() in {"user-agent", "referer", "origin",
+                                                        "cookie", "authorization"}}
             picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", url, re.I))
             return True
         picked["resolve_error"] = True

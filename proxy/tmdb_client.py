@@ -10,7 +10,19 @@ _CACHE=OrderedDict(); _INFLIGHT={}; _TTL=7*24*3600; _FAIL_TTL=600
 
 def _key(title,year,kind): return f"{kind}:{title.strip().lower()}:{year or ''}"
 def image_url(path,size='original'):
-    return f"https://image.tmdb.org/t/p/{size}{path}" if path else ''
+    # P2-10：图片前缀改读配置 tmdb_image_base（原先硬编码同一前缀，
+    # 改配置键对行为零影响，属死配置）。读不到时回退默认前缀。
+    base = "https://image.tmdb.org/t/p"
+    try:
+        import config as _cfg
+    except ImportError:
+        _cfg = None
+    if _cfg is not None:
+        try:
+            base = str(_cfg.read("tmdb_image_base", base) or base).rstrip("/")
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return f"{base}/{size}{path}" if path else ''
 
 async def lookup(title, year=None, kind='movie', *, api_key='', language='zh-CN', timeout=5, api_base='https://api.themoviedb.org/3'):
     if not api_key or not title: return None

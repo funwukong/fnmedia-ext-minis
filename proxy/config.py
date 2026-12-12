@@ -129,13 +129,9 @@ def _backup_order_key(b: Path) -> tuple[float, str, int]:
     return (mtime, "", 0)
 
 
-def _backup_config() -> Path | None:
-    """把当前 config.json 复制一份带时间戳的备份，只留最近 N 份。
-
-    由 _persist 在成功写入后调用，备份即“最近一次完好的配置”。"""
+def _backup_bytes(data: bytes) -> Path | None:
+    """把给定的配置字节写一份带时间戳的备份，只留最近 N 份。"""
     try:
-        if not _STATE.is_file():
-            return None
         d = _backup_dir()
         d.mkdir(parents=True, exist_ok=True)
         import datetime
@@ -147,7 +143,7 @@ def _backup_config() -> Path | None:
         while dst.exists():
             dst = d / f"config-{ts}-{i}.json"
             i += 1
-        dst.write_bytes(_STATE.read_bytes())
+        dst.write_bytes(data)
         os.chmod(dst, 0o600)
         # 按新旧删最旧：见 _backup_order_key，同秒备份只按名字会误删新备份。
         for old in sorted(d.glob("config-*.json"),
@@ -157,6 +153,19 @@ def _backup_config() -> Path | None:
             except OSError:
                 pass
         return dst
+    except Exception as e:
+        _log.warning("config backup failed: %s: %s", type(e).__name__, e)
+        return None
+
+
+def _backup_config() -> Path | None:
+    """把当前 config.json 复制一份带时间戳的备份，只留最近 N 份。
+
+    保留给外部调用（测试/手动备份）；_persist 改走写前备份，见下。"""
+    try:
+        if not _STATE.is_file():
+            return None
+        return _backup_bytes(_STATE.read_bytes())
     except Exception as e:
         _log.warning("config backup failed: %s: %s", type(e).__name__, e)
         return None
@@ -274,7 +283,7 @@ DEFAULTS = {
     # ---- 内存缓存预算（运行期实时读取，改档立即生效）----
     # 档位：standard=标准（旧版行为）、low=低内存（小内存 NAS/容器）、
     # custom=自定义（用下面四个 _mb 键）。四个键单位均为 MB。
-    "cache_budget_profile": "standard",
+    "cache_budget_profile": "auto",  # auto=按总内存选档（≤1.5GB 用 low）
     "agg_cache_mb": 128,        # 搜索聚合结果缓存字节上限
     "playlist_cache_mb": 64,    # 改写后播放清单缓存字节上限
     "hls_reg_cache_mb": 64,     # HLS 线路注册表缓存字节上限
@@ -311,15 +320,22 @@ DEFAULTS = {
     # 顺序；lib_placement：front/back/after；lib_anchor：after 的锚点本地库
     # guid；lib_acl：{用户 guid: [允许的库键，含 "__online__" 标记]}；
     # acl_default_visible/acl_default_online：未配置账号的默认（True=可见，
-    # fail-open 默认，上游原样；False=隐藏。识别不到身份的会话也按这两项
-    # 处理，见 vlibs.account_can_see）。
+    # False=隐藏。识别不到身份的会话也按这两项处理，见
+    # vlibs.account_can_see）。新装默认 fail-closed（False）：新子账号
+    # 默认看不到虚拟库，需管理员在管理页逐个授权或改回 True；存量配置
+    # 已保存的值不受影响（v3 迁移的 fail-open 语义只作用于旧版本配置）。
     "lib_hidden": [],
     "lib_order": [],
     "lib_placement": "front",
     "lib_anchor": "",
     "lib_acl": {},
-    "acl_default_visible": True,
-    "acl_default_online": True,
+    "acl_default_visible": False,
+    "acl_default_online": False,
+    # v1→v2 自动翻出来的标记（P1-B2）：True 表示这两项是迁移自动翻的
+    # 或从未被用户改过，v2→v3 迁移可翻回；用户在管理页改过后 save()
+    # 会把它清掉，迁移不再翻。默认 True（旧 v2 配置无该标记，沿用旧
+    # 行为翻回 True，见 tests/test_config.py 的迁移用例）。
+    "acl_v2_auto": True,
     "hot_library_title": "🌐在线热门",
     "hot_limit": 300,          # 四库合计保留条数上限
     "hot_per_source": 120,    # 每个资源站最多抓取的可播条目
@@ -347,12 +363,14 @@ DEFAULTS = {
     # grace_hours：轮换后旧令牌仍可用的宽限（小时，默认 24）。
     # max_age_days：令牌最长年龄（天），0 = 不按年龄强制过期（默认，避免
     #   用户久未登录被锁死；如需强制轮换可改成如 90，过期后须重新生成）。
+    # setup_done：是否已有过一次成功验令；False 时首次登录取令牌入口可用。
     # admin_auth_max_failures/lockout_seconds/window_seconds：登录限流阈值。
     "admin_token_created_at": 0,
     "admin_token_previous": "",
     "admin_token_previous_expires_at": 0,
     "admin_token_grace_hours": 24,
     "admin_token_max_age_days": 0,
+    "admin_setup_done": False,
     "admin_auth_max_failures": 5,
     "admin_auth_lockout_seconds": 900,
     "admin_auth_window_seconds": 900,
@@ -372,6 +390,10 @@ DEFAULTS = {
     # 检查/下载插件更新安装包时可选的 HTTP(S) 代理（仅更新用途）。
     # 留空则回退 subscription_proxy，再不行直连。仅存于本机 state，不随包分发。
     "update_proxy": "",
+    # 自更新是否提示预发布版（P1-A10）：默认 False，只提示正式版；
+    # 设 True 才把预发布（如 1.0.1-beta.1）也当候选。正式版与预发布
+    # 同版本号时永远优先正式版。
+    "updater_include_prerelease": False,
     # —— 网盘过期转存清理（P1-8，与上游调用点默认值一致）——
     # 默认开启：转存只是可随时重新生成的缓存副本，过期不清理会无限占用
     # 用户网盘空间；TTL 6h：覆盖一次正常观影（点播时实时换链，清理只删
@@ -381,9 +403,12 @@ DEFAULTS = {
     "pan_cache_ttl_hours": 6,
     # 网盘播放缓存保留天数（1/3/7 天）；0 表示沿用 pan_cache_ttl_hours。
     "pan_cache_ttl_days": 0,
-    # PanSou 网盘搜索（自托管实例；上游同款配置键）
+    # PanSou 网盘搜索（自托管实例；上游同款配置键）。地址默认留空：
+    # 旧默认指向某个第三方实例，等于把搜索词发给陌生服务器；未填地址
+    # 时网盘搜索线不提供（见 pansou._pansou_available）。存量配置里
+    # 已保存的地址不受影响。
     "pansou_enabled": True,
-    "pansou_url": "https://bus.wulii.eu.cc",
+    "pansou_url": "",
     "pansou_cloud_types": "quark,uc,aliyun",
     "pansou_src": "all",
     "pansou_timeout": 30.0,
@@ -395,10 +420,12 @@ DEFAULTS = {
     # 分片编码参数(SPS)指纹去广告：识别"重新编码拼接、无任何结构特征"的广告。
     # 只读分片头 4~32KB，按块时长加权投票 + 多重守卫，判定不确定时绝不删。
     "ad_filter_sps": True,
-    # 红果短剧（HGDJ）伪媒体库：由本机 HGDJ 服务提供元数据/播放流，
-    # 插件仅充当客户端，本机服务缺省监听 127.0.0.1:18098。
+    # 红果剧场虚拟库：内嵌 hongguo-web 引擎（Node 子进程，127.0.0.1:18099）
+    # 提供元数据/解密播放流，只分流红果数据。hgdj_url 留空=内嵌引擎；
+    # 填自定义地址=外置同协议服务。解密缓存字节上限默认 2GB。
     "hgdj_enabled": False,
-    "hgdj_url": "http://127.0.0.1:18098",
+    "hgdj_url": "",
+    "hgdj_cache_max_mb": 2048,
     # ---- P2 开关 ----
     # 追剧提醒：开启后，收藏的剧集数变多时在管理页 / _ext/follow 提醒。
     "follow_enabled": True,
@@ -422,7 +449,11 @@ DEFAULTS = {
 }
 
 # 已废弃、需从旧配置里清除的键
-_DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources", "tmdb_api_key"}
+_DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources", "tmdb_api_key",
+               # P2-11：已删键。旧磁盘文件里的残留键若不进 _DEPRECATED，会被
+               # load() 原样带入内存、后续任一次 _persist 写回，永久保留。
+               "catalog_subcat_enabled",  # v1.2.30 二级库目录整体下线时已删
+               "catalog_cat_exclude"}  # v1.2.12 已删
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
 
 
@@ -443,6 +474,60 @@ def _normalize_source(source: dict, *, builtin: bool, override: dict | None = No
     if out["drpy"]:
         out["xsrc"] = True
     return out
+
+
+def _coerce_bool(v, default: bool) -> bool:
+    """把任意输入归一化为 bool：字符串 "false"/"0"/"no"/"off" 判 False。
+
+    裸 bool("false") 是 True，磁盘上的 "false" 会被误读为开启——
+    这是 P1-B4 的根因，中央归一化是唯一修复点。
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off", ""):
+            return False
+    return default
+
+
+def _normalize_config(cfg: dict) -> dict:
+    """按 DEFAULTS 类型归一化配置值（P1-B4）。
+
+    磁盘上的 "false"/"0"/字符串数字会被误读，这里在 load()/save()
+    中央按 DEFAULTS 的类型强制转换，非法值回默认。未知键（不在
+    DEFAULTS 里）原样保留，不动。
+    """
+    for k, dv in DEFAULTS.items():
+        if k not in cfg:
+            continue
+        v = cfg[k]
+        if isinstance(dv, bool):
+            cfg[k] = _coerce_bool(v, dv)
+        elif isinstance(dv, int):
+            try:
+                cfg[k] = int(v)
+            except (TypeError, ValueError):
+                cfg[k] = dv
+        elif isinstance(dv, float):
+            try:
+                cfg[k] = float(v)
+            except (TypeError, ValueError):
+                cfg[k] = dv
+        elif isinstance(dv, str):
+            if not isinstance(v, str):
+                cfg[k] = dv if v is None else str(v)
+        elif isinstance(dv, list):
+            if not isinstance(v, list):
+                cfg[k] = dv
+        elif isinstance(dv, dict):
+            if not isinstance(v, dict):
+                cfg[k] = dv
+    return cfg
 
 
 class Config:
@@ -469,6 +554,9 @@ class Config:
                 _log.error("no usable config backup, falling back to defaults")
             cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
             cfg.update(j)
+            # 中央类型归一化（P1-B4）：磁盘上的 "false"/"0"/字符串数字
+            # 在这里按 DEFAULTS 类型强制转换，非法值回默认。
+            _normalize_config(cfg)
             # 存量版本号：v1→v2→v3 迁移链的判定依据，须在下面 setdefault
             # 补当前版本之前读取。缺失该键的旧配置视为 v1；键存在但
             # 解析失败时（如 "2.0"、"abc"、None）不得误判为 v1——按
@@ -496,84 +584,38 @@ class Config:
             cfg["sources"] = config_stages.merge_sources(
                 DEFAULT_SOURCES, saved, removed, _normalize_source, _retired_id)
             cfg["removed_ids"] = sorted(removed)
-            # 旧版本（单库/小数量）保存过的热门参数自动升级到深度爬取规模；
-            # 仅在检测到旧小值时迁移一次，用户之后自定义的大值不会被覆盖。
+            # 旧版本（单库/小数量）保存过的热门参数自动升级到深度爬取规模。
+            # 只在版本迁移时跑一次（stored_version < 3）：低内存 NAS 用户
+            # 有意设低的值，升级后不再被每重启一次就强制放大（P1-B3）。
             migrated = False
             _need_token_persist = False
-            try:
-                if int(cfg.get("hot_limit", 0)) <= 120 and int(DEFAULTS["hot_limit"]) > 120:
-                    cfg["hot_limit"] = DEFAULTS["hot_limit"]; migrated = True
-                if int(cfg.get("hot_per_source", 0)) <= 40:
-                    cfg["hot_per_source"] = DEFAULTS["hot_per_source"]; migrated = True
-                if not cfg.get("hot_pages_per_source"):
-                    cfg["hot_pages_per_source"] = DEFAULTS["hot_pages_per_source"]; migrated = True
-            except (TypeError, ValueError):
-                pass
-            # v1→v2 一次性迁移（decisions-2-failclosed）：多用户可见性默认改
-            # fail-closed。旧配置两项默认 True，存量用户也须翻成 False；只在
-            # 存量版本 < 2 时跑一次，之后立即由 v2→v3 接力（v1 配置走完整链，
-            # 最终仍为 True）。
-            # v2→v3 一次性迁移（fail-open 回滚）：多用户可见性默认改回
-            # fail-open。v2 存量用户（含已在真机跑过 v1→v2、两项已落盘为
-            # False 的）一次性翻回 True；只在存量版本 < 3 时跑一次，之后
-            # 用户在管理页手动改回 False 会保留（版本号已是 3，不再迁移）。
-            # 迁移跑与不跑都记一条日志；版本无法确定或高于当前版本时只警告，
-            # 不重跑破坏性迁移（解析失败误判为 v1 会把用户显式设的值翻掉）。
+            if _stored_version is not None and _stored_version < 3:
+                try:
+                    if int(cfg.get("hot_limit", 0)) <= 120 and int(DEFAULTS["hot_limit"]) > 120:
+                        cfg["hot_limit"] = DEFAULTS["hot_limit"]; migrated = True
+                    if int(cfg.get("hot_per_source", 0)) <= 40:
+                        cfg["hot_per_source"] = DEFAULTS["hot_per_source"]; migrated = True
+                    if not cfg.get("hot_pages_per_source"):
+                        cfg["hot_pages_per_source"] = DEFAULTS["hot_pages_per_source"]; migrated = True
+                except (TypeError, ValueError):
+                    pass
+            # 版本迁移只走 config_stages.migrate_versions 一处权威实现
+            # （P1-B1：此前这里另有一份内联 v1→v2/v2→v3 翻转，与之重复，
+            # 日志各打两遍，已删）。v1→v2 / v2→v3 的语义见该函数：
+            # v1→v2 翻 fail-closed，v2→v3 翻回 fail-open；版本无法确定
+            # 或高于当前版本时只警告，不重跑破坏性迁移。
             migration = config_stages.migrate_versions(
                 cfg, j, stored_version=_stored_version,
                 version_known=_version_known, version_missing=_version_missing,
                 current_version=CONFIG_VERSION, log=_log)
+            migrated = migrated or migration["migrated"]
             _acl_migrated = migration["acl_migrated"]
             _version_normalized = migration["version_normalized"]
-            if not _version_known:
-                # 无法确定版本：跳过 v1→v2 / v2→v3 破坏性迁移，用户值原样保留；
-                # 只把版本号归一化为当前版本（非破坏性），避免每次加载都重复警告。
-                _log.warning(
-                    "config_version unparsable (%r), skipping v1->v2/v2->v3 "
-                    "migration; keeping user values and normalizing "
-                    "version to %d", j.get("config_version"), CONFIG_VERSION)
-                cfg["config_version"] = CONFIG_VERSION
-                _version_normalized = True
-                migrated = True
-            elif _stored_version > CONFIG_VERSION:
-                # 未来版本降级使用：不迁移、不降版本号，只警告（新版本可能
-                # 已写入本版本不认识的键，静默改写会丢数据）。
-                _log.warning(
-                    "config_version %d is newer than supported %d; "
-                    "skipping migration, keeping stored values as-is",
-                    _stored_version, CONFIG_VERSION)
-            else:
-                _cur_version = _stored_version
-                if _cur_version < 2:
-                    cfg["acl_default_visible"] = False
-                    cfg["acl_default_online"] = False
-                    cfg["config_version"] = 2
-                    _cur_version = 2
-                    _acl_migrated = True
-                    migrated = True
-                    _log.info(
-                        "config migration v1->v2: acl defaults flipped to "
-                        "fail-closed (stored version %s%s)", _stored_version,
-                        " (version key missing, treated as v1)"
-                        if _version_missing else "")
-                if _cur_version < 3:
-                    cfg["acl_default_visible"] = True
-                    cfg["acl_default_online"] = True
-                    cfg["config_version"] = 3
-                    _acl_migrated = True
-                    migrated = True
-                    _log.info(
-                        "config migration v2->v3: acl defaults flipped back "
-                        "to fail-open (stored version %s)", _stored_version)
-                else:
-                    _log.info(
-                        "config migration skipped: stored version %d is "
-                        "current, no migration needed", _stored_version)
             if migrated:
                 _mig_keys = ("hot_limit", "hot_per_source", "hot_pages_per_source")
                 if _acl_migrated:
                     _mig_keys += ("acl_default_visible", "acl_default_online",
-                                  "config_version")
+                                  "acl_v2_auto", "config_version")
                 if _version_normalized:
                     _mig_keys += ("config_version",)
                 j.update({k: cfg[k] for k in _mig_keys})
@@ -589,17 +631,22 @@ class Config:
             _need_token_persist = config_stages.maintain_admin_token(
                 cfg, now=int(_time.time()),
                 new_token=lambda: secrets.token_hex(32), log=_log)
-            # load() 里只在两种情况下落盘：文件本就不存在（首次生成令牌，
-            # 否则重启后令牌会变），或刚从备份恢复（顺手修好已损坏的主配置）。
-            # 其余情况（老令牌补打戳、过期旧令牌清理）只改内存，等下一次
-            # save() 再落盘——避免覆盖用户手改后待修复的配置文件。
-            if _need_token_persist and (_read_missing or self._restored_from_backup):
+            # load() 里落盘只在：文件本就不存在、刚从备份恢复，或刚生成了
+            # 新令牌（P1-B10：新令牌只改内存不落盘时，重启后会再生成另一枚，
+            # 用户手里那枚就失效了）。老令牌补打戳、过期旧令牌清理只改内存，
+            # 等下一次 save() 再落盘——避免覆盖用户手改后待修复的配置文件。
+            _token_is_new = not j.get("admin_token")
+            if _need_token_persist and (_read_missing or self._restored_from_backup
+                                        or _token_is_new):
                 try:
                     self._persist(cfg, backup=False)
                 except Exception as e:
                     _log.warning("admin token persist failed: %s: %s",
                                  type(e).__name__, e)
             self._cfg = cfg
+            # load() 成功替换配置后代际号 +1（P1-B9）：手改 config.json
+            # 后热路径缓存（如直连白名单）才能立即失效，否则要重启才生效。
+            self._rev += 1
             try:
                 self._mtime = _STATE.stat().st_mtime
             except FileNotFoundError:
@@ -643,9 +690,9 @@ class Config:
     def read(self, key: str, default=None):
         """单键读取（热路径用）：不做整份配置的深拷贝。
 
-        返回值是内部对象的**直接引用**，调用方只可读取，不可原地修改
-        （标量如 bool/int/str/None 本身不可变，天然安全；list/dict 若需
-        修改，请先自行拷贝或改用 ``get()``）。
+        返回值：标量（bool/int/str/None）直接返回；list/dict/set 返回
+        深拷贝（P2-13：旧文档称“直接引用”与实现不符——调用方原地改
+        容器会污染内部配置，现文档与实现一致：容器一律深拷贝）。
 
         ``config.get().get(k, d)`` 每次都要把整份配置 json 往返一遍
         （实测约 370µs，随配置增大而变慢）。播放链路上 hls_race 每个请求
@@ -682,11 +729,14 @@ class Config:
             return tuple(cfg.get(k, default) for k in keys)
         with _LOCK:
             cfg = self._cfg or {}
-            return tuple(
-                copy.deepcopy(cfg.get(k, default))
-                if isinstance(cfg.get(k, default), (dict, list, set))
-                else cfg.get(k, default)
-                for k in keys)
+            out = []
+            for k in keys:
+                # P2-13：原先每键调两次 cfg.get（isinstance 判一次、取值一次），
+                # 现只取一次。
+                v = cfg.get(k, default)
+                out.append(copy.deepcopy(v)
+                           if isinstance(v, (dict, list, set)) else v)
+            return tuple(out)
 
     def enabled_sources(self):
         self.maybe_reload()
@@ -708,13 +758,25 @@ class Config:
         return True
 
     def save(self, patch: dict):
+        """Patch 指定键并落盘。返回 {"applied": [...], "ignored": [...]}（P1-B5）：
+        未知键会被静默丢弃，调用方须把 ignored_keys 回显给用户，
+        避免“保存成功但不生效”的假象。"""
         with _LOCK:
             # We already hold the global config lock; clone once without calling
             # the public getter's JSON round-trip deepcopy path.
             cfg = json.loads(json.dumps(self._cfg))
+            applied = []
+            ignored = []
             for k, v in patch.items():
                 if k in cfg:
                     cfg[k] = v
+                    applied.append(k)
+                else:
+                    ignored.append(k)
+            # 用户显式改 acl 默认后，v2→v3 迁移不再自动翻（P1-B2）。
+            if ("acl_default_visible" in patch
+                    or "acl_default_online" in patch):
+                cfg["acl_v2_auto"] = False
             # 直接改写令牌（非轮换路径）时同步刷新创建时间、清掉旧令牌：
             # 直接改写没有宽限期，优雅轮换请走 rotate_admin_token()。
             if "admin_token" in patch:
@@ -724,7 +786,10 @@ class Config:
                     cfg["admin_token_created_at"] = int(_time.time())
                     cfg["admin_token_previous"] = ""
                     cfg["admin_token_previous_expires_at"] = 0
+            # 中央类型归一化（P1-B4）：写入前按 DEFAULTS 类型强制转换。
+            _normalize_config(cfg)
             self._persist(cfg)
+            return {"applied": applied, "ignored": ignored}
 
     # ---- 管理令牌（admin_token 安全强化）----
     def admin_token_info(self, now=None):
@@ -734,10 +799,17 @@ class Config:
             return admin_auth.token_info(json.loads(json.dumps(self._cfg)), now)
 
     def verify_admin_token(self, candidate: str, now=None):
-        """校验候选令牌。返回 ``(是否通过, 原因)``，见 admin_auth.verify_token。"""
+        """校验候选令牌。返回 ``(是否通过, 原因)``，见 admin_auth.verify_token。
+        首次校验通过时把 ``admin_setup_done`` 置 True（仅写一次），永久关闭
+        登录卡的“生成令牌”首次取令牌入口。"""
         import admin_auth
         with _LOCK:
-            return admin_auth.verify_token(json.loads(json.dumps(self._cfg)), candidate, now)
+            ok, reason = admin_auth.verify_token(json.loads(json.dumps(self._cfg)), candidate, now)
+            if ok and not self._cfg.get("admin_setup_done"):
+                cfg = json.loads(json.dumps(self._cfg))
+                cfg["admin_setup_done"] = True
+                self._persist(cfg)
+            return ok, reason
 
     def rotate_admin_token(self, now=None):
         """轮换管理令牌并返回 ``(新令牌原文, 令牌状态)``。
@@ -770,18 +842,81 @@ class Config:
             return new_tok, admin_auth.token_info(cfg, now)
 
     def _persist(self, cfg: dict, backup: bool = True):
+        """原子写配置（P1-B11）：跨进程文件锁 + 唯一临时文件名 + fsync。
+
+        - 跨进程锁：多进程/多实例同时保存不再互相覆盖（原先只有进程内
+          线程锁 `_LOCK`，跨进程无效）；
+        - 唯一临时文件名：固定 `config.tmp` 会被并发写入互相覆盖；
+        - fsync 文件与父目录：断电后最新写入不丢。
+        失败时抛错，调用方决定是否回滚；主配置与写前备份都还完好。
+        """
         _STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(_STATE)
-        # 成功写入后再备份：备份 = 最近一次已知的完好配置，
-        # 主配置日后被外部写坏时可直接恢复到它。load() 里首次生成令牌
-        # 的落盘不备份（backup=False），否则一份默认配置的备份会挡住
-        # 之后真正的用户配置备份。
+        try:
+            import fcntl
+        except ImportError:
+            # Windows：无 fcntl，退回仅进程内锁（_LOCK 已由调用方持有）。
+            self._persist_locked(cfg, backup=backup)
+            return
+        lock_path = _STATE.with_suffix(".lock")
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            self._persist_locked(cfg, backup=backup)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+    def _persist_locked(self, cfg: dict, backup: bool = True):
+        # P0-6 写前备份：先把旧配置原样存一份，再写新文件。
+        # 旧实现是写后备份——新文件一写坏，最新一份“备份”就是这份坏
+        # 配置，连续几次保存后好备份全被轮换掉，等于没有回滚能力。
+        # backup=False（load() 首次生成令牌的落盘）不备份：此时旧文件
+        # 不存在或只是默认配置，不占备份名额。
+        import secrets
+        old_bytes = None
         if backup:
-            _backup_config()
+            try:
+                if _STATE.is_file():
+                    old_bytes = _STATE.read_bytes()
+            except OSError:
+                _log.debug("_persist read old config failed", exc_info=True)
+                old_bytes = None
+        tmp = _STATE.with_name(
+            f"{_STATE.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cfg, ensure_ascii=False, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        # 写前校验：临时文件必须能解析为 JSON dict，否则不替换主配置，
+        # 旧配置与写前备份都还完好。
+        try:
+            _check = json.loads(tmp.read_text(encoding="utf-8"))
+            if not isinstance(_check, dict):
+                raise ValueError("config tmp is not a dict")
+        except Exception:
+            _log.error("config persist aborted: tmp file invalid, "
+                       "keeping old config")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        tmp.replace(_STATE)
+        # fsync 父目录：rename 本身也要落盘，断电后新文件才不丢。
+        try:
+            dir_fd = os.open(_STATE.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            _log.debug("_persist dir fsync failed", exc_info=True)
+        if backup and old_bytes is not None:
+            _backup_bytes(old_bytes)
         self._cfg = cfg
         self._mtime = _STATE.stat().st_mtime
         self._rev += 1
@@ -1072,7 +1207,9 @@ class Config:
         if not sid:
             return False
         with _LOCK:
-            cfg = self._cfg
+            # 先深拷贝再改（P1-B12）：原地改 self._cfg 时 _persist 失败
+            # 会导致内存已改、磁盘未改；并发读还可能读到半改状态。
+            cfg = self._copy_current()
             for s in (cfg.get("sources") or []):
                 if s.get("id") == sid:
                     if bool(s.get("enabled", True)) == bool(enabled):
@@ -1081,6 +1218,38 @@ class Config:
                     self._persist(cfg)
                     return True
         return False
+
+    def set_sources_enabled(self, sids: list[str], enabled: bool) -> int:
+        """批量改启用位，一次落盘（idj 插件批量启停用）。返回实际改动数。"""
+        want = {str(s) for s in sids if str(s or "")}
+        if not want:
+            return 0
+        changed = 0
+        with _LOCK:
+            cfg = self._copy_current()
+            for s in (cfg.get("sources") or []):
+                if s.get("id") in want \
+                        and bool(s.get("enabled", True)) != bool(enabled):
+                    s["enabled"] = bool(enabled)
+                    changed += 1
+            if changed:
+                self._persist(cfg)
+        return changed
+
+    def clear_standalone(self, kind: str = "") -> int:
+        """一键取消独立库标记（kind 非空时只清该类源）。返回清掉的个数。"""
+        changed = 0
+        with _LOCK:
+            cfg = self._copy_current()
+            for s in (cfg.get("sources") or []):
+                if kind and str(s.get("kind") or "") != kind:
+                    continue
+                if s.get("standalone"):
+                    s["standalone"] = False
+                    changed += 1
+            if changed:
+                self._persist(cfg)
+        return changed
 
     def remove_source(self, sid: str) -> tuple[bool, str]:
         with _LOCK:
@@ -1110,17 +1279,19 @@ class Config:
         保留管理令牌相关字段（admin_token 等），否则重置后管理员进不来。
         """
         with _LOCK:
-            cfg = dict(DEFAULTS)
+            # 深拷贝（P1-B14）：dict(DEFAULTS) 是浅拷贝，可变值会与
+            # DEFAULTS 共用同一对象，改配置会污染默认模板。
+            cfg = json.loads(json.dumps(DEFAULTS))
             _retired_id = "bili" + "bili"
             cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
                               if s.get("id") != _retired_id]
             cfg["removed_ids"] = []
             old = self._copy_current()
-            for k in ("admin_token", "admin_token_created_at",
-                      "admin_token_previous",
-                      "admin_token_previous_expires_at"):
-                if k in old:
-                    cfg[k] = old[k]
+            # 保留全部令牌元数据与登录限流策略（P1-B14）：只重置 4 个字段
+            # 会把宽限/最长年龄/限流阈值静默改回默认。
+            for k in list(old.keys()):
+                if k.startswith("admin_token") or k.startswith("admin_auth_"):
+                    cfg[k] = copy.deepcopy(old[k])
             self._persist(cfg)
             self.load()
             return True, "ok"
@@ -1136,7 +1307,10 @@ class Config:
             return []
         removed: list[str] = []
         with _LOCK:
-            srcs = list(self._cfg.get("sources") or [])
+            # 先深拷贝再改（P1-B12）：原地改 self._cfg["sources"] 时
+            # _persist 失败会导致内存已改、磁盘未改。
+            cfg = self._copy_current()
+            srcs = list(cfg.get("sources") or [])
             kept = []
             for s in srcs:
                 api = str(s.get("api") or "").strip().rstrip("/").lower()
@@ -1145,8 +1319,8 @@ class Config:
                 else:
                     kept.append(s)
             if removed:
-                self._cfg["sources"] = kept
-                self._persist(self._cfg)
+                cfg["sources"] = kept
+                self._persist(cfg)
         return removed
 
     def restore_builtin(self) -> tuple[bool, str]:
@@ -1227,6 +1401,24 @@ def clamp_cache_budget_mb(raw, default: int = 64) -> int:
     return max(CACHE_BUDGET_MIN_MB, min(CACHE_BUDGET_MAX_MB, val))
 
 
+_TOTAL_RAM_MB: int | None = None
+
+
+def _total_ram_mb() -> int:
+    global _TOTAL_RAM_MB
+    if _TOTAL_RAM_MB is None:
+        try:
+            for line in open("/proc/meminfo", encoding="utf-8"):
+                if line.startswith("MemTotal:"):
+                    _TOTAL_RAM_MB = int(line.split()[1]) // 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            _log.debug("meminfo read failed", exc_info=True)
+        if _TOTAL_RAM_MB is None:
+            _TOTAL_RAM_MB = 4096
+    return _TOTAL_RAM_MB
+
+
 def cache_budget_mb(key: str) -> int:
     """实时读取某缓存的字节预算（MB）。
 
@@ -1235,8 +1427,12 @@ def cache_budget_mb(key: str) -> int:
     走 config.read 的锁内直取路径，不做整份配置深拷贝。"""
     if key not in CACHE_BUDGET_KEYS:
         key = "agg_cache_mb"
-    profile = str(config.read("cache_budget_profile", "standard") or "standard")
+    profile = str(config.read("cache_budget_profile", "auto") or "auto")
     default = CACHE_BUDGET_PROFILES["standard"][key]
+    if profile == "auto":
+        # 小内存 NAS（≤1.5GB）自动 low 档：standard 合计约 320MB，
+        # 叠加双 Node 进程在 512MB-1GB 机器上有 OOM 风险。
+        profile = "low" if _total_ram_mb() <= 1536 else "standard"
     if profile == "custom":
         return clamp_cache_budget_mb(config.read(key, default), default)
     table = CACHE_BUDGET_PROFILES.get(profile) or CACHE_BUDGET_PROFILES["standard"]

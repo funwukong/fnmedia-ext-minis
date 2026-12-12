@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""红果短剧（HGDJ）伪媒体库。
+"""红果剧场（HGDJ）虚拟媒体库：只分流红果数据，不与其它源聚合。
 
-HGDJ 是一个本机 companion 服务（飞牛 NAS 上需另行部署），本机监听
-``http://127.0.0.1:18098``，对外提供：
+数据引擎是内嵌的 hongguo-web 核心（Node 子进程，见 hongguo_engine.py
+与 assets/hongguo/NOTICE.md），监听 ``http://127.0.0.1:18099``，提供：
 
-- ``GET /api/recommend``            -> ``{"items":[...]}``
-- ``GET /api/browse?category=<cat>&page=<n>``
-                                   -> ``{"items":[...],"pagination":{"total","totalPages"}}``
-- ``GET /api/series/<sid>``         -> ``{"detail":{"series_name","series_intro",
-                                      "series_cover","tags","episode_cnt","vid_list":[...]}}``
-- ``GET /api/play/<sid>/<ep>``      -> 解密 mp4 流（支持 Range，Content-Type video/mp4）
+- ``GET /latest?genre=short_play``  -> ``{"items":[...]}``（最新上架）
+- ``GET /browse?genre=<genre>``     -> ``{"items":[...],"has_more","next_offset"}``
+- ``GET /episodes?series_id=<sid>`` -> ``{"meta":{...},"episodes":[...]}``
+- ``GET /stream?series_id=<sid>&ep=<n>`` -> 解密 mp4 流（支持 Range）
 
-本模块只做 **客户端**：拉取 companion 的元数据，伪造飞牛原生 item/season/episode/stream
-结构，并把播放请求代理到 companion 的 ``/api/play``。整条播放链走“云盘直连”类型
-（``cloud_storage_info={cloud_storage_type:2}`` + ``isDirectLinkEnabled:1``），
-以绕过飞牛原生播放器对非网盘直链报 -99985 的限制（与 aimimang 同思路）。
+本模块做 **客户端 + 飞牛伪装**：拉取引擎元数据，伪造飞牛原生
+item/season/episode/stream 结构，播放请求代理到引擎 ``/stream``。
+整条播放链走“云盘直连”类型（``cloud_storage_info={cloud_storage_type:2}``
++ ``isDirectLinkEnabled:1``），以绕过飞牛原生播放器对非网盘直链报
+-99985 的限制（与 aimimang 同思路）。
 
-开关（config.py DEFAULTS）：``hgdj_enabled=False``、``hgdj_url``。默认关闭；用户需
-在管理页打开，且本机已部署 HGDJ companion 服务，媒体库才会出现数据。
+开关（config.py DEFAULTS）：``hgdj_enabled=False``（管理页可开关）、
+``hgdj_url``（留空=内嵌引擎；填自定义地址=外置同协议服务）、
+``hgdj_cache_max_mb=2048``（解密缓存字节上限）。默认关闭；打开后
+引擎自动拉起、库自动加载，无需 Docker 或另行部署。
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from typing import Any, Optional
 
 import httpx
 
+import hongguo_engine
 from config import config
 
 try:
@@ -45,22 +47,30 @@ _log = get_logger("hgdj")
 
 # 与 app.py:60 保持一致；播放直链与代理路由都挂在这个前缀下。
 ONLINE_PREFIX = "/v/media/online"
-HGDJ_DEFAULT_URL = "http://127.0.0.1:18098"
+# 旧版外置 companion 的默认地址：配置里残留此值时按内嵌引擎处理。
+HGDJ_LEGACY_URL = "http://127.0.0.1:18098"
 HGDJ_LIB_GUID = "on" + hashlib.md5(b"fnv-hgdj-lib").hexdigest()[:30]
-HGDJ_LIB_NAME = "红果短剧"
-HGDJ_TTL = 1800            # 库列表/推荐缓存时长（秒）
+HGDJ_LIB_NAME = "红果剧场"
+HGDJ_TTL = 6 * 3600        # 库刷新间隔（秒）：全量建库要打几十个上游签名请求，太频繁会拖卡整机
 HGDJ_DETAIL_TTL = 3600     # 单部详情解析缓存时长（秒）
-HGDJ_CATS = ("real-drama", "comic-drama", "ai-drama", "comic")
-_LOAD_CONCURRENCY = 6
+# 引擎分类（hongguo-web genre）：真人短剧 / 漫剧 / AI短剧
+HGDJ_GENRES = ("short_play", "comic_series", "ai_series")
+_BROWSE_MAX_PAGES = 10     # 每分类最多翻页数
+_BROWSE_PAGE_LIMIT = 120   # 引擎单页上限（旧值 60 且首屏不回 has_more，
+                           # 实际只拿到最新上架 60 部）
 
 STATE = Path(__file__).resolve().parent.parent / "state" / "hgdj" / "library.json"
 
-# 模块级缓存（进程内，避免每个请求都打 companion）。
-_config_cache: tuple[float, tuple[bool, str]] = (0.0, (False, HGDJ_DEFAULT_URL))
+# 模块级缓存（进程内，避免每个请求都打引擎）。
+_config_cache: tuple[float, tuple[bool, str, bool]] = (0.0, (False, "", True))
+_disk_loaded = False
+_refreshing = False
 _cache: dict[str, Any] = {"ts": 0.0, "items": {}, "order": [], "totals": {},
                           "total_pages": {}, "all_loaded": False}
 _cache_lock = threading.Lock()
 _resolve_lock = threading.Lock()
+_last_fetch_stats: dict = {}
+_last_play: dict = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -99,7 +109,14 @@ def parse_hgdj_mg(mg: str) -> Optional[tuple[str, int]]:
 
 
 def is_hgdj_series(g: str) -> bool:
-    return g == HGDJ_LIB_GUID or g.startswith("hgdj-season:") or g.startswith("on") and len(g) == 32 and _cache["items"].get(g, {}).get("hgdj")
+    if g == HGDJ_LIB_GUID or g.startswith("hgdj-season:"):
+        return True
+    if not (g.startswith("on") and len(g) == 32):
+        return False
+    # 进程重启后直达详情/播放时缓存可能还没从磁盘载入，
+    # 不载入就判定 False、落到官方后端报「无法访问」。
+    _ensure_disk_loaded()
+    return bool(_cache["items"].get(g, {}).get("hgdj"))
 
 
 def is_hgdj_episode(g: str) -> bool:
@@ -110,6 +127,22 @@ def is_hgdj_media_guid(mg: str) -> bool:
     return mg.startswith("hgdj-mg:")
 
 
+def series_guid_of(guid: str) -> str:
+    """任意红果 guid（剧/季/集/media）→ 剧 guid；非红果返回空串。
+
+    客户端点详情页播放时传的常是剧 guid 而非集 guid，只认集 guid
+    会落到官方后端报「资源不存在」。"""
+    if not guid:
+        return ""
+    if guid.startswith("hgdj-ep:") or guid.startswith("hgdj-mg:"):
+        return guid.split(":", 1)[1].rsplit(":", 1)[0]
+    if guid.startswith("hgdj-season:"):
+        return guid[len("hgdj-season:"):]
+    if guid != HGDJ_LIB_GUID and is_hgdj_series(guid):
+        return guid
+    return "" 
+
+
 def lib_guid() -> str:
     return HGDJ_LIB_GUID
 
@@ -118,32 +151,69 @@ def enabled() -> bool:
     return bool(config.read("hgdj_enabled",False))
 
 
-def _cfg() -> tuple[bool, str]:
+def _cfg() -> tuple[bool, str, bool]:
+    """(开关, 引擎基地址, 是否内嵌引擎)。
+
+    hgdj_url 留空或残留旧 companion 默认地址 -> 内嵌引擎；
+    填了其它地址 -> 外置同协议服务（不拉起内嵌子进程、不带本地密钥）。
+    """
     global _config_cache
     now = time.time()
     if now - _config_cache[0] < 2.0:
         return _config_cache[1]
-    val = (enabled(), config.read("hgdj_url",HGDJ_DEFAULT_URL) or HGDJ_DEFAULT_URL)
+    url = str(config.read("hgdj_url", "") or "").strip().rstrip("/")
+    if not url or url == HGDJ_LEGACY_URL:
+        val = (enabled(), hongguo_engine.BASE_URL, True)
+    else:
+        val = (enabled(), url, False)
     _config_cache = (now, val)
     return val
 
 
+def embedded_mode() -> bool:
+    return _cfg()[2]
+
+
+def invalidate_config_cache() -> None:
+    """管理页改开关后清掉 2 秒配置缓存，让 kick_refresh 读到新值。"""
+    global _config_cache
+    _config_cache = (0.0, _config_cache[1])
+
+
+async def _auth_headers(embedded: bool) -> dict[str, str]:
+    if not embedded:
+        return {}
+    key = await hongguo_engine.api_key()
+    return {"x-api-key": key} if key else {}
+
+
+async def _ensure_engine(embedded: bool) -> bool:
+    """内嵌模式确保子进程在跑；外置模式恒 True（可用性由请求本身验证）。"""
+    if not embedded:
+        return True
+    return await hongguo_engine.ensure_running()
+
+
 # --------------------------------------------------------------------------- #
-# companion 请求
+# 引擎请求
 # --------------------------------------------------------------------------- #
-async def _get_json(client: httpx.AsyncClient, url: str, timeout: float = 20.0) -> Optional[dict]:
+async def _get_json(client: httpx.AsyncClient, url: str,
+                    headers: Optional[dict] = None,
+                    timeout: float = 30.0) -> Optional[dict]:
     try:
-        r = await client.get(url, timeout=timeout)
+        r = await client.get(url, headers=headers or {}, timeout=timeout)
         if r.status_code >= 400:
+            _log.debug("_get_json %s -> HTTP %s", url, r.status_code)
             return None
-        return r.json()
-    except Exception:
-        _log.debug("_get_json failed", exc_info=True)
+        j = r.json()
+        return j if isinstance(j, dict) else None
+    except (httpx.HTTPError, ValueError):
+        _log.debug("_get_json failed: %s", url, exc_info=True)
         return None
 
 
 def _http() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(20), trust_env=False, follow_redirects=True)
+    return httpx.AsyncClient(timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -151,9 +221,9 @@ def _http() -> httpx.AsyncClient:
 # --------------------------------------------------------------------------- #
 def _raw_rec(raw: dict) -> dict:
     sid = raw.get("series_id") or raw.get("seriesId")
-    title = raw.get("series_name") or raw.get("name") or ""
-    cover = raw.get("series_cover") or raw.get("cover") or ""
-    intro = raw.get("series_intro") or raw.get("intro") or ""
+    title = raw.get("title") or raw.get("series_name") or raw.get("name") or ""
+    cover = raw.get("cover") or raw.get("series_cover") or ""
+    intro = raw.get("abstract") or raw.get("series_intro") or raw.get("intro") or ""
     tags = raw.get("tags") or []
     if isinstance(tags, str):
         tags = [t.strip() for t in tags.split(",") if t.strip()]
@@ -172,6 +242,7 @@ def _raw_rec(raw: dict) -> dict:
         "tags": tags,
         "year": 2026,
         "site": HGDJ_LIB_NAME,
+        "episode_cnt": n,
         "hgdj": True,
         "hgdj_sid": sid,
         "hgdj_resolved": False,
@@ -196,25 +267,54 @@ def _merge(rec: dict, old: dict | None) -> dict:
 # --------------------------------------------------------------------------- #
 # 库加载 / 缓存
 # --------------------------------------------------------------------------- #
-def _save() -> None:
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(_cache, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(STATE)
+_last_save_ts = 0.0
+_save_lock = threading.Lock()
+
+
+def _save(force: bool = False) -> None:
+    """落盘节流：整库 JSON 有 MB 级，详情打开就同步写会卡事件循环。
+    30 秒内只写一次，后台线程写；建库完成等关键点 force。"""
+    global _last_save_ts
+    now = time.time()
+    with _save_lock:
+        if not force and now - _last_save_ts < 30:
+            return
+        _last_save_ts = now
+        snapshot = json.dumps(_cache, ensure_ascii=False)
+
+    def _write() -> None:
+        try:
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATE.with_suffix(".tmp")
+            tmp.write_text(snapshot, encoding="utf-8")
+            tmp.replace(STATE)
+        except OSError:
+            _log.warning("hgdj cache save failed", exc_info=True)
+
+    threading.Thread(target=_write, daemon=True).start()
 
 
 def _load_disk() -> bool:
-    global _cache
+    global _cache, _disk_loaded
+    _disk_loaded = True
     try:
         j = json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         _log.debug("_load_disk failed", exc_info=True)
         return False
-    if not isinstance(j, dict):
+    if not isinstance(j, dict) or not isinstance(j.get("items"), dict):
         return False
+    j.setdefault("order", list(j["items"].keys()))
+    j.setdefault("ts", 0.0)
+    j.setdefault("all_loaded", False)
     with _cache_lock:
         _cache = j
     return True
+
+
+def _ensure_disk_loaded() -> None:
+    if not _disk_loaded:
+        _load_disk()
 
 
 def _stale() -> bool:
@@ -233,10 +333,12 @@ def _covers() -> list[str]:
 
 
 def cached_posters(n: int = 6) -> list[str]:
+    _ensure_disk_loaded()
     return _covers()[:n]
 
 
 def total() -> int:
+    _ensure_disk_loaded()
     return len(_cache.get("order", []))
 
 
@@ -283,9 +385,10 @@ def episode_num(rec: dict) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# 详情解析（companion /api/series/<sid>）
+# 详情解析（引擎 /episodes?series_id=<sid>）
 # --------------------------------------------------------------------------- #
 async def ensure_resolved(guid: str) -> None:
+    _ensure_disk_loaded()
     with _cache_lock:
         rec = _cache["items"].get(guid)
         if rec is None:
@@ -296,92 +399,134 @@ async def ensure_resolved(guid: str) -> None:
         sid = rec.get("hgdj_sid")
     if sid is None:
         return
-    _, base = _cfg()
+    _, base, embedded = _cfg()
+    if not await _ensure_engine(embedded):
+        return
+    headers = await _auth_headers(embedded)
     async with _http() as client:
-        j = await _get_json(client, f"{base}/api/series/{sid}")
+        j = await _get_json(client, f"{base}/episodes?series_id={sid}", headers)
     if not j:
         return
-    detail = j.get("detail") or {}
-    vid_list = detail.get("vid_list") or []
+    meta = j.get("meta") or {}
+    ep_rows = j.get("episodes") or []
     with _cache_lock:
         rec = _cache["items"].get(guid)
         if rec is None:
             return
-        rec["title"] = detail.get("series_name") or rec.get("title") or ""
-        rec["overview"] = detail.get("series_intro") or rec.get("overview") or ""
-        rec["pic"] = detail.get("series_cover") or rec.get("pic") or ""
-        rec["pic_cms"] = detail.get("series_cover") or rec.get("pic_cms") or ""
-        tags = detail.get("tags") or rec.get("tags") or []
+        rec["title"] = meta.get("title") or rec.get("title") or ""
+        rec["overview"] = meta.get("abstract") or rec.get("overview") or ""
+        rec["pic"] = meta.get("cover") or rec.get("pic") or ""
+        rec["pic_cms"] = meta.get("cover") or rec.get("pic_cms") or ""
+        tags = meta.get("tags") or rec.get("tags") or []
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",") if t.strip()]
         rec["tags"] = tags
         try:
-            n = int(detail.get("episode_cnt") or len(vid_list) or rec.get("episode_cnt") or 0)
+            n = int(meta.get("episode_cnt") or len(ep_rows)
+                    or rec.get("episode_cnt") or 0)
         except (TypeError, ValueError):
             n = 0
+        rec["episode_cnt"] = n
         eps = []
-        if vid_list:
-            for vid in vid_list:
-                ep_no = int(vid.get("episode") or vid.get("index") or len(eps) + 1)
-                eps.append({"name": vid.get("name") or f"第{ep_no}集",
-                            "hgdj_ep": ep_no, "hgdj_vid": vid})
-        else:
+        for row in ep_rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                ep_no = int(row.get("index") or len(eps) + 1)
+            except (TypeError, ValueError):
+                ep_no = len(eps) + 1
+            eps.append({"name": row.get("title") or f"第{ep_no}集",
+                        "hgdj_ep": ep_no, "hgdj_vid": row.get("vid") or ""})
+        if not eps:
             eps = [{"name": f"第{i}集", "hgdj_ep": i} for i in range(1, n + 1)]
         rec["eps"] = eps
         rec["hgdj_resolved"] = True
         rec["hgdj_resolved_at"] = time.time()
     _save()
+    _prewarm_first_ep(eps, base, headers)
 
 
 # --------------------------------------------------------------------------- #
-# 库刷新（companion /api/recommend + 每分类 /api/browse 全部分页）
+# 库刷新（引擎 /latest 最新上架 + 每分类 /browse 分页）
 # --------------------------------------------------------------------------- #
 async def fetch_library(force: bool = False) -> bool:
-    on, base = _cfg()
+    on, base, embedded = _cfg()
     if not on:
         return False
+    _ensure_disk_loaded()
     if not force and not _stale() and _cache.get("all_loaded"):
         return True
-    async with _http() as client:
-        recs: dict[str, dict] = {}
-        order: list[str] = []
+    if not await _ensure_engine(embedded):
+        _log.warning("hgdj fetch_library: engine unavailable")
+        return False
+    headers = await _auth_headers(embedded)
+    recs: dict[str, dict] = {}
+    order: list[str] = []
 
-        # 推荐
-        j = await _get_json(client, f"{base}/api/recommend")
-        items = (j or {}).get("items") or []
+    def _ingest(items: list) -> list[str]:
+        sids: list[str] = []
         for raw in items:
+            if not isinstance(raw, dict):
+                continue
             rec = _raw_rec(raw)
-            recs[rec["guid"]] = _merge(rec, recs.get(rec["guid"]))
-            if rec["guid"] not in order:
-                order.append(rec["guid"])
+            if not rec.get("hgdj_sid") or not rec.get("title"):
+                continue
+            with _cache_lock:
+                recs[rec["guid"]] = _merge(rec, recs.get(rec["guid"]))
+                if rec["guid"] not in order:
+                    order.append(rec["guid"])
+            sids.append(str(rec["hgdj_sid"]))
+        return sids
 
-        # 分类浏览：逐分类翻完全部分页
-        sem = asyncio.Semaphore(_LOAD_CONCURRENCY)
+    stats: dict[str, int] = {}
+    async with _http() as client:
+        # 最新上架打头（相当于推荐位）：三分类都拉
+        for genre in HGDJ_GENRES:
+            j = await _get_json(
+                client,
+                f"{base}/latest?genre={genre}&only_today=false"
+                f"&limit={_BROWSE_PAGE_LIMIT}",
+                headers)
+            stats[f"latest:{genre}"] = len(_ingest((j or {}).get("items") or []))
 
-        async def _browse(cat: str):
-            page = 1
-            while True:
-                url = f"{base}/api/browse?category={cat}&page={page}"
-                jp = await _get_json(client, url)
+        max_pages = _BROWSE_MAX_PAGES if (force or total() < 300) else 2
+
+        async def _browse(genre: str) -> None:
+            seen: list[str] = []
+            offset = 0
+            for _page in range(max_pages):
+                url = (f"{base}/browse?genre={genre}"
+                       f"&limit={_BROWSE_PAGE_LIMIT}")
+                if offset > 0 or seen:
+                    url += f"&offset={offset}&seen={','.join(seen[-300:])}"
+                jp = await _get_json(client, url, headers)
                 if not jp:
                     break
                 its = jp.get("items") or []
-                pag = jp.get("pagination") or {}
-                with _cache_lock:
-                    for raw in its:
-                        rec = _raw_rec(raw)
-                        recs[rec["guid"]] = _merge(rec, recs.get(rec["guid"]))
-                        if rec["guid"] not in order:
-                            order.append(rec["guid"])
-                total_pages = int(pag.get("totalPages") or 0)
-                if not its or (total_pages and page >= total_pages):
+                if not its:
                     break
-                page += 1
-                if page > 200:
+                seen.extend(_ingest(its))
+                stats[f"browse:{genre}"] = len(seen)
+                if not jp.get("has_more"):
+                    break
+                try:
+                    offset = int(jp.get("next_offset") or 0)
+                except (TypeError, ValueError):
+                    break
+                if offset <= 0:
                     break
 
-        await asyncio.gather(*(_browse(c) for c in HGDJ_CATS))
+        # 串行翻页 + 间隔：三分类并发打签名接口易触发上游风控
+        # （列表能刷、取流空响应），慢一点但稳。已有库时增量刷新
+        # （每分类只翻 2 页补新），全量只在空库/强制重建时跑，
+        # 免得每 6 小时一轮几十个签名请求拖卡整机。
+        for genre in HGDJ_GENRES:
+            await _browse(genre)
+            await asyncio.sleep(0.5)
 
+    if not recs:
+        _log.warning("hgdj fetch_library: engine returned no items, keep old cache")
+        return False
     with _cache_lock:
         # 合并到既有缓存（保留已解析详情）
         for g, rec in recs.items():
@@ -394,8 +539,47 @@ async def fetch_library(force: bool = False) -> bool:
         _cache["order"] = new_order
         _cache["ts"] = time.time()
         _cache["all_loaded"] = True
-    _save()
+    _save(force=True)
+    global _last_fetch_stats
+    _last_fetch_stats = {"ts": time.time(), "total": len(order), **stats}
+    _log.info("hgdj library loaded: %s series %s", len(order), stats)
     return True
+
+
+def kick_refresh(force: bool = False) -> None:
+    """非阻塞触发库加载（mediadb 列表/管理页开关调用）。
+
+    开关关：停内嵌引擎。开关开且库为空/过期（或 force）：后台拉库。
+    无运行中事件循环时静默跳过（下次请求再触发）。
+    """
+    global _refreshing
+    on, _base, embedded = _cfg()
+    if not on:
+        if embedded:
+            hongguo_engine.stop()
+        return
+    _ensure_disk_loaded()
+    if _refreshing:
+        return
+    if not force and total() > 0 and not _stale() and _cache.get("all_loaded"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _log.debug("hgdj kick_refresh: no running loop", exc_info=True)
+        return
+    _refreshing = True
+
+    async def _run() -> None:
+        global _refreshing
+        try:
+            await fetch_library(force=force)
+        except (httpx.HTTPError, OSError, ValueError):
+            _log.warning("hgdj background refresh failed", exc_info=True)
+        finally:
+            _refreshing = False
+
+    loop.create_task(_run())
 
 
 # --------------------------------------------------------------------------- #
@@ -579,6 +763,30 @@ def synth_play(guid: str, rec: dict, headers: dict[str, str]) -> dict:
     ag = "ona" + guid[2:][:29]
     mg = media_guid_of(guid, ep)
     return {
+        # 网页播放器靠 guid/item 进播放页，缺了路由变 /v/video/undefined。
+        "guid": episode_guid_of(guid, ep),
+        "grand_guid": guid,
+        "parent_guid": season_guid_of(guid),
+        "type": "Episode",
+        "duration": int(rec.get("duration") or 0),
+        "play_config": {},
+        "direct_link_audio_index": -1,
+        "item": {
+            "guid": episode_guid_of(guid, ep),
+            "title": rec.get("title", ""),
+            "tv_title": rec.get("title", ""),
+            "type": "Episode",
+            "season_number": 1,
+            "episode_number": ep,
+            "parent_guid": season_guid_of(guid),
+            "ancestor_guid": HGDJ_LIB_GUID,
+            "ancestor_name": HGDJ_LIB_NAME,
+            "poster": rec.get("pic_cms") or "",
+            "posters": [rec["pic_cms"]] if rec.get("pic_cms") else [],
+            "can_play": 1,
+            "media_guid": mg,
+            "video_guid": vg,
+        },
         "audio_guid": ag,
         "audio_index": -1,
         "hls_time": 6,
@@ -613,9 +821,9 @@ def synth_play(guid: str, rec: dict, headers: dict[str, str]) -> dict:
 
 
 def media_url(series_guid: str, ep: int) -> str:
-    """companion 直接播放流地址（不经过本插件代理，留给需要裸链的场景）。"""
-    _, base = _cfg()
-    return f"{base}/api/play/{series_guid and _sid_of(series_guid)}/{ep}"
+    """引擎直接播放流地址（不经过本插件代理；内嵌模式需另带 x-api-key）。"""
+    _, base, _embedded = _cfg()
+    return f"{base}/stream?series_id={series_guid and _sid_of(series_guid)}&ep={ep}"
 
 
 def _sid_of(series_guid: str) -> Any:
@@ -624,32 +832,47 @@ def _sid_of(series_guid: str) -> Any:
 
 
 # --------------------------------------------------------------------------- #
-# 代理：GET {ONLINE_PREFIX}/hgdj/{guid}.mp4?ep=N -> companion /api/play/<sid>/<ep>
+# 代理：GET {ONLINE_PREFIX}/hgdj/{guid}.mp4?ep=N -> 引擎 /stream?series_id&ep
 # --------------------------------------------------------------------------- #
 async def proxy_media(guid: str, ep: int, req_headers: dict[str, str]):
     """返回 (status_code, headers_dict, byte_iterator) 供 StreamingResponse 使用。
 
-    companion /api/play 支持 Range（用于拖拽）。这里透传 Range 头。
+    引擎 /stream 支持 Range（用于拖拽），这里透传 Range 头；首次播放
+    需等引擎下载+解密落盘，超时给足 240 秒。
     """
+    _ensure_disk_loaded()
+    if guid.startswith("hgdj-ep:"):
+        guid = guid[len("hgdj-ep:"):].rsplit(":", 1)[0]
     with _cache_lock:
         rec = _cache["items"].get(guid)
         sid = rec.get("hgdj_sid") if rec else None
     if sid is None:
+        _last_play.update(ts=time.time(), ok=False,
+                          detail=f"播放代理找不到剧目 guid={guid[:40]}（404）")
         return 404, {}, None
-    _, base = _cfg()
-    url = f"{base}/api/play/{sid}/{ep}"
-    fwd = {}
+    _, base, embedded = _cfg()
+    if not await _ensure_engine(embedded):
+        return 502, {}, None
+    url = f"{base}/stream?series_id={sid}&ep={ep}"
+    fwd = await _auth_headers(embedded)
     for h in ("range", "user-agent", "referer"):
         if h in req_headers:
             fwd[h] = req_headers[h]
-    client = httpx.AsyncClient(timeout=httpx.Timeout(240, sock_read=240),
-                               trust_env=False, follow_redirects=True)
+    # httpx.Timeout 没有 sock_read 参数（旧代码写错，proxy_media 一调用
+    # 就 TypeError，播放器只看到转圈）；read 给足首集下载+解密时间。
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10, read=600, write=60, pool=60),
+        trust_env=False, follow_redirects=True)
     try:
         r = await client.send(client.build_request("GET", url, headers=fwd), stream=True)
-    except Exception:
-        _log.debug("proxy_media failed: guid=%s ep=%s", guid, ep, exc_info=True)
+    except httpx.HTTPError as e:
+        _log.warning("hgdj proxy_media failed: ep=%s %s", ep, type(e).__name__)
+        _last_play.update(ts=time.time(), ok=False,
+                          detail=f"引擎取流失败：{type(e).__name__}")
         await client.aclose()
         return 502, {}, None
+    _last_play.update(ts=time.time(), ok=r.status_code < 400,
+                      detail=f"引擎 /stream 返回 HTTP {r.status_code}")
 
     async def _gen():
         try:
@@ -674,6 +897,7 @@ async def proxy_media(guid: str, ep: int, req_headers: dict[str, str]):
 # --------------------------------------------------------------------------- #
 def search_items(kw: str, limit: int = 20) -> list[dict]:
     """仅查本地已缓存标题（不再额外打 upstream）。返回 series_card 列表。"""
+    _ensure_disk_loaded()
     kw = (kw or "").strip().lower()
     if not kw:
         return []
@@ -688,3 +912,164 @@ def search_items(kw: str, limit: int = 20) -> list[dict]:
             if len(out) >= limit:
                 break
     return out
+
+
+def _prewarm_first_ep(eps: list, base: str, headers: dict) -> None:
+    """详情页打开即后台预热第 1 集解密，点播放时尽量已落盘。"""
+    vid = ""
+    for row in eps:
+        if isinstance(row, dict) and row.get("hgdj_vid"):
+            vid = str(row["hgdj_vid"])
+            break
+    if not vid:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run() -> None:
+        try:
+            async with _http() as client:
+                await client.get(f"{base}/prewarm?vid={vid}",
+                                 headers=headers, timeout=10)
+        except httpx.HTTPError:
+            _log.debug("hgdj prewarm failed", exc_info=True)
+
+    loop.create_task(_run())
+
+
+async def diagnose() -> list[dict]:
+    """红果环境全通检测：引擎层 + 上游列表/剧集/取流三段实测。"""
+    checks = await hongguo_engine.diagnose()
+    on, base, embedded = _cfg()
+    checks.insert(0, {"name": "红果开关", "ok": on,
+                      "detail": "已启用" if on else "未启用（先打开开关）"})
+    if total() == 0:
+        kick_refresh()
+    checks.append({"name": "库内片单", "ok": total() > 0,
+                   "detail": f"{total()} 部"
+                   + (f"，最近建库 {_last_fetch_stats}" if _last_fetch_stats else "")})
+    if _last_play:
+        checks.append({"name": "最近播放", "ok": bool(_last_play.get("ok")),
+                       "detail": str(_last_play.get("detail") or "")})
+    # 库权限自检：列表能看但点播「没有访问权限」多半是这里——
+    # 子账号白名单里没有 hgdj，或未配置账号默认不可见且身份识别不出。
+    try:
+        import config as _cfgmod
+        _hidden = "hgdj" in (_cfgmod.config.read("lib_hidden", []) or [])
+        _acl = _cfgmod.config.read("lib_acl", {}) or {}
+        _default_vis = bool(_cfgmod.config.read("acl_default_visible", True))
+        _missing = [g for g, allow in _acl.items()
+                    if isinstance(allow, (list, set)) and "hgdj" not in allow]
+        _acl_ok = not _hidden and not _missing and _default_vis
+        _detail = (f"全局隐藏={_hidden}，未配置账号默认可见={_default_vis}，"
+                   f"已配置账号 {len(_acl)} 个，其中未授权红果 {len(_missing)} 个")
+        if not _acl_ok:
+            _detail += ("；去管理页「子账号授权」给账号勾上红果剧场，"
+                        "或把未配置账号默认改回可见")
+        checks.append({"name": "库权限", "ok": _acl_ok, "detail": _detail})
+    except Exception as e:  # noqa: BLE001 诊断不抛
+        checks.append({"name": "库权限", "ok": False,
+                       "detail": f"读取失败：{type(e).__name__}: {e}"})
+    if not on:
+        return checks
+    if not await _ensure_engine(embedded):
+        checks.append({"name": "上游列表接口", "ok": False,
+                       "detail": "引擎未运行，无法实测（先看上面哪项红）"})
+        return checks
+    headers = await _auth_headers(embedded)
+    async with _http() as client:
+        j = await _get_json(
+            client, f"{base}/latest?genre=short_play&only_today=false&limit=5",
+            headers, timeout=30)
+        items = (j or {}).get("items") or []
+        checks.append({"name": "上游列表接口", "ok": bool(items),
+                       "detail": f"/latest 返回 {len(items)} 条" if items
+                       else "/latest 空响应（上游风控/签名失效）"})
+        sid = ""
+        if items and isinstance(items[0], dict):
+            sid = str(items[0].get("series_id") or "")
+        if not sid:
+            with _cache_lock:
+                for rec in _cache["items"].values():
+                    if rec.get("hgdj_sid"):
+                        sid = str(rec["hgdj_sid"])
+                        break
+        vid = ""
+        if sid:
+            je = await _get_json(client, f"{base}/episodes?series_id={sid}",
+                                 headers, timeout=30)
+            eps = (je or {}).get("episodes") or []
+            if eps and isinstance(eps[0], dict):
+                vid = str(eps[0].get("vid") or "")
+            checks.append({"name": "上游剧集接口", "ok": bool(eps),
+                           "detail": f"/episodes 返回 {len(eps)} 集" if eps
+                           else "/episodes 空响应"})
+        if vid:
+            jv = await _get_json(client, f"{base}/video_url?vid={vid}",
+                                 headers, timeout=30)
+            ok = bool(jv and (jv.get("url") or jv.get("video_url")))
+            codec = str((jv or {}).get("codec") or "")
+            playable = (jv or {}).get("playable")
+            detail = "能拿到播放直链" if ok else (
+                "取不到直链：上游按出口 IP/请求特征收紧时整批空响应，"
+                "列表正常但播不了就是这个；等冷却或换出口再试")
+            if codec:
+                detail += f"（编码 {codec}"
+                detail += "，仅 BVC2 时播放器可能解不了）" if playable is False else "）"
+            checks.append({"name": "上游取流接口",
+                           "ok": ok and playable is not False,
+                           "detail": detail})
+    # 真流探测：走与播放器完全相同的 proxy_media 路径拉首集前 64KB，
+    # 区分「接口通」与「真能出画面字节」。
+    first_guid = ""
+    with _cache_lock:
+        for g in _cache.get("order") or []:
+            if (_cache["items"].get(g) or {}).get("hgdj_sid"):
+                first_guid = g
+                break
+    if first_guid:
+        started = time.monotonic()
+        try:
+            status, hdrs, gen = await asyncio.wait_for(
+                proxy_media(first_guid, 1, {"range": "bytes=0-65535"}),
+                timeout=120)
+            got = 0
+            if gen is not None:
+                async for chunk in gen:
+                    got += len(chunk)
+                    if got >= 65536:
+                        break
+                await gen.aclose()
+            elapsed = time.monotonic() - started
+            checks.append({
+                "name": "首集真流探测", "ok": status in (200, 206) and got > 0,
+                "detail": f"proxy_media HTTP {status}，收到 {got} 字节，"
+                          f"耗时 {elapsed:.1f}s，Content-Type "
+                          f"{hdrs.get('Content-Type') or hdrs.get('content-type') or '?'}"})
+        except asyncio.TimeoutError:
+            checks.append({"name": "首集真流探测", "ok": False,
+                           "detail": "120 秒内没出首字节：首集下载+解密太慢"
+                                     "或卡住（看引擎日志尾）"})
+        except Exception as e:  # noqa: BLE001 诊断不抛
+            checks.append({"name": "首集真流探测", "ok": False,
+                           "detail": f"探测异常：{type(e).__name__}: {e}"})
+    tail = hongguo_engine.log_tail()
+    if tail:
+        checks.append({"name": "引擎日志尾", "ok": True,
+                       "detail": " | ".join(tail)})
+    return checks
+
+
+def record_play(ok: bool, detail: str) -> None:
+    """播放路由入口记录（被 ACL 拦/没进代理也能在诊断里看到）。"""
+    _last_play.update(ts=time.time(), ok=ok, detail=detail)
+
+
+def cached_rec(series_guid: str) -> dict | None:
+    """同步读缓存 rec（收藏元信息等不便 await 的场合）。"""
+    _ensure_disk_loaded()
+    with _cache_lock:
+        rec = _cache["items"].get(series_guid)
+        return dict(rec) if rec else None

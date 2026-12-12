@@ -49,6 +49,55 @@ async def run_blocking_source(func, *args):
     return await loop.run_in_executor(
         _BLOCKING_SOURCE_EXECUTOR, functools.partial(func, *args))
 
+
+def write_state_json(path, blob: str) -> None:
+    """用户数据状态文件落盘：写前轮转备份（.bak1/.bak2）+ fsync + 原子替换。
+
+    history/marks 是用户数据，旧逻辑无备份、损坏静默回空后被下次
+    flush 覆盖，断电即不可恢复。备份只轮转「能解析为 JSON」的旧文件，
+    避免把已损坏的主文件轮转进备份位污染好备份。
+    """
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+    p = _Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if p.exists() and p.stat().st_size > 0:
+            _json.loads(p.read_text(encoding="utf-8"))
+            bak1 = p.with_suffix(p.suffix + ".bak1")
+            bak2 = p.with_suffix(p.suffix + ".bak2")
+            if bak1.exists():
+                _os.replace(bak1, bak2)
+            _os.replace(p, bak1)
+    except (OSError, ValueError):
+        _log.debug("state backup rotate failed: %s", p, exc_info=True)
+    tmp = p.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(blob)
+        f.flush()
+        _os.fsync(f.fileno())
+    _os.replace(tmp, p)
+
+
+def read_state_json(path) -> dict:
+    """读状态 JSON：主文件损坏时依次回退 .bak1/.bak2，全坏才回 {}。"""
+    import json as _json
+    from pathlib import Path as _Path
+    p = _Path(path)
+    for cand in (p, p.with_suffix(p.suffix + ".bak1"),
+                 p.with_suffix(p.suffix + ".bak2")):
+        try:
+            j = _json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(j, dict):
+            if cand != p:
+                _log.warning("state file %s corrupt, recovered from %s",
+                             p.name, cand.name)
+            return j
+    return {}
+
 try:
     from urllib.parse import urlsplit
 except Exception:  # pragma: no cover

@@ -20,13 +20,41 @@ def test_defaults_load_without_file(monkeypatch, tmp_path):
     cfg = c.get()
     assert cfg["config_version"] == config_mod.CONFIG_VERSION
     assert cfg["hot_library_enabled"] is True
-    # fail-open 默认：未配置账号默认能看到虚拟库、能在线搜索
-    assert cfg["acl_default_visible"] is True
-    assert cfg["acl_default_online"] is True
+    # 新装默认 fail-closed：未配置账号默认看不到虚拟库、不能在线搜索
+    # （存量配置已保存的值不受影响，v2→v3 迁移语义见下方用例）
+    assert cfg["acl_default_visible"] is False
+    assert cfg["acl_default_online"] is False
     assert cfg["admin_token"]  # 首次加载自动生成
     assert len(cfg["admin_token"]) == 64  # token_hex(32) = 256 bit
     assert cfg["admin_token_created_at"] > 0
     assert any(s["id"] == "baofeng" for s in cfg["sources"])
+
+
+def test_string_false_and_zero_normalize_to_bool_false(monkeypatch, tmp_path):
+    # 3C（P2-27）：布尔归一化补 "false"/"0" 用例。2C 的 _normalize_config
+    # 已在 load()/save() 中央归一化；此处断言磁盘上的字符串 "false"、
+    # "0"、"off" 不会被裸 bool() 误读为 True（旧 bug：line_fastest:"false"
+    # 实际开启竞速）。
+    state = _patch_state(monkeypatch, tmp_path)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({
+        "config_version": 3,
+        "hot_library_enabled": "false",
+        "line_fastest": "0",
+        "welfare_library_enabled": "off",
+        "domain_heal_enabled": "true",
+        "hot_limit": "222",
+    }), encoding="utf-8")
+    c = config_mod.Config()
+    assert c.read("hot_library_enabled") is False
+    assert c.read("line_fastest") is False
+    assert c.read("welfare_library_enabled") is False
+    assert c.read("domain_heal_enabled") is True
+    assert c.read("hot_limit") == 222
+    # save() 路径同样归一化。
+    c.save({"hot_library_enabled": "false", "hot_limit": "333"})
+    assert c.read("hot_library_enabled") is False
+    assert c.read("hot_limit") == 333
 
 
 def test_first_install_persists_default_config(monkeypatch, tmp_path):

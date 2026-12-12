@@ -110,13 +110,18 @@ def is_valid_list_page(status: int, body: str, expect_json: bool = False) -> boo
 
 def candidates(working: str, ext: str, primary: str,
                backups: list[str] | None = None) -> list[str]:
-    """按优先级去重后的候选域名列表。"""
+    """按优先级去重后的候选域名列表（P1-D9：封顶 5 个，备份列表很长时
+    自愈一次不再耗时数分钟）。"""
     out: list[str] = []
     for raw in [working, ext, primary, *(backups or [])]:
         h = normalize_host(raw)
         if h and h not in out:
             out.append(h)
-    return out
+    return out[:_HEAL_MAX_CANDIDATES]
+
+
+_HEAL_MAX_CANDIDATES = 5
+_HEAL_TOTAL_BUDGET = 60.0
 
 
 def heal(primary_api: str, ext: str = "", backups: list[str] | None = None,
@@ -126,9 +131,12 @@ def heal(primary_api: str, ext: str = "", backups: list[str] | None = None,
     fetch(url) -> (status, body)，由调用方提供（便于测试注入假请求）。
     primary_api 是主域名的完整 API 地址（如 .../api.php/provide/vod/at/json），
     换域名时只换 host，path / query 保持不变。
+    总预算 60 秒（P1-D9）：单候选最长 12 秒，5 个候选最坏 60 秒，超时即停。
     """
     if fetch is None:
         return None
+    import time as _time
+    _deadline = _time.monotonic() + _HEAL_TOTAL_BUDGET
     try:
         primary_host = normalize_host(primary_api)
     except Exception:
@@ -139,6 +147,9 @@ def heal(primary_api: str, ext: str = "", backups: list[str] | None = None,
     path = urllib.parse.urlparse(primary_api).path or ""
     query = urllib.parse.urlparse(primary_api).query
     for host in candidates(working, ext, primary_host, backups):
+        if _time.monotonic() >= _deadline:
+            _log.warning("heal total budget exceeded: primary=%s", primary_api)
+            return None
         url = host + path + (("?" + query) if query else "")
         try:
             status, body = fetch(url)

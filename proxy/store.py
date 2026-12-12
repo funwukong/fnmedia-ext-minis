@@ -31,6 +31,8 @@ _log = get_logger("store")
 
 _GUID_PREFIX = "on"
 _TTL = 24 * 3600
+# _play（起播一次性凭证）条数上限（P2-23）：只增不减，超限删最旧。
+_PLAY_MAX = 200
 _MAX_TITLES = 4000
 _STATE = Path(__file__).resolve().parent.parent / "state" / "titles.json"
 # 超过该字节数的 titles.json 走流式载入（逐条解析、边读边裁剪），
@@ -380,120 +382,175 @@ class Store:
         return {k: _expand_brief(v) for k, v in capped.items()}, capped_o
 
     def _load_streaming(self) -> tuple[dict, dict]:
-        """大文件流式载入：逐条解析 titles/orig，边读边按条数上限裁剪，
-        读完再按字节上限裁剪；任意时刻内存里最多只有上限内的条目，
-        不再把整个超限文件全量解析进内存。"""
+        """大文件流式载入（P1-C10）：按 64KB 块增量读文件并逐条解析
+        titles/orig，边读边按条数/字节上限裁剪；任意时刻内存里最多
+        只有上限内的条目 + 一个 64KB 读块 + 当前正在解析的值，不再把
+        整个超限文件全量读入内存（原先首行即 read_text() 全量读入，
+        100MB 级文件峰值内存即 100MB 文本 + 解析后结构）。
+        """
         from collections import deque
-
-        text = self._state.read_text(encoding="utf-8")
         dec = json.JSONDecoder()
-
-        def skip_ws(i: int) -> int:
-            while i < len(text) and text[i] in " \t\r\n":
-                i += 1
-            return i
-
-        def parse_titles(i: int, keep: deque, max_n: int, budget: int) -> int:
-            if text[i] != "{":
-                raise ValueError("'titles' is not an object")
-            i += 1
-            kept_bytes = 0
-            while True:
-                i = skip_ws(i)
-                if i >= len(text):
-                    raise ValueError("unterminated 'titles' object")
-                if text[i] == "}":
-                    return i + 1
-                key, i = dec.raw_decode(text, i)
-                i = skip_ws(i)
-                if text[i] != ":":
-                    raise ValueError("expected ':' in 'titles'")
-                i = skip_ws(i + 1)
-                bstart = i
-                brief, i = dec.raw_decode(text, i)
-                if isinstance(brief, dict):
-                    # 落盘形态就是紧凑形态：原始 JSON 切片的字节数即该条
-                    # 在文件里占的字节，直接取用，不再对每条做
-                    # _expand_brief + _compact_brief + json.dumps 往返测字节。
-                    # 展开也推迟到最后，只展开最终存活的条目。
-                    size = len(text[bstart:i].encode("utf-8"))
-                    keep.append((key, brief, size))
-                    kept_bytes += size
-                    while keep and (len(keep) > max_n
-                                    or (budget > 0 and kept_bytes > budget)):
-                        _, _, old = keep.popleft()
-                        kept_bytes -= old
-                else:
-                    _log.warning("_load: dropping non-object title entry %r",
-                                 key)
-                i = skip_ws(i)
-                if text[i] == ",":
-                    i += 1
-                    continue
-                if text[i] == "}":
-                    return i + 1
-                raise ValueError("expected ',' or '}' in 'titles'")
-
-        def parse_orig(i: int) -> tuple[int, dict]:
-            if text[i] != "{":
-                raise ValueError("'orig' is not an object")
-            i += 1
-            out: dict = {}
-            while True:
-                i = skip_ws(i)
-                if i >= len(text):
-                    raise ValueError("unterminated 'orig' object")
-                if text[i] == "}":
-                    return i + 1, out
-                key, i = dec.raw_decode(text, i)
-                i = skip_ws(i)
-                if text[i] != ":":
-                    raise ValueError("expected ':' in 'orig'")
-                i = skip_ws(i + 1)
-                val, i = dec.raw_decode(text, i)
-                if isinstance(val, str):
-                    out[key] = val
-                i = skip_ws(i)
-                if text[i] == ",":
-                    i += 1
-                    continue
-                if text[i] == "}":
-                    return i + 1, out
-                raise ValueError("expected ',' or '}' in 'orig'")
-
         max_n, max_bytes, _ = _cache_cfg()
         keep: deque = deque()
         orig: dict = {}
-        # 字节预算：解析时即按落盘字节增量裁剪，读完无需再整体算一遍。
         budget = int(max_bytes * 0.92) if max_bytes > 0 else 0
-        i = skip_ws(0)
-        if i >= len(text) or text[i] != "{":
-            raise ValueError("titles.json top level is not an object")
-        i += 1
-        while True:
-            i = skip_ws(i)
-            if i >= len(text):
-                raise ValueError("unterminated top-level object")
-            if text[i] == "}":
-                break
-            key, i = dec.raw_decode(text, i)
-            i = skip_ws(i)
-            if text[i] != ":":
-                raise ValueError("expected ':' at top level")
-            i = skip_ws(i + 1)
-            if key == "titles":
-                i = parse_titles(i, keep, max_n, budget)
-            elif key == "orig":
-                i, orig = parse_orig(i)
+
+        # 增量读缓冲：buf 是未消费的文本，pos 是当前解析位置（buf 内偏移）。
+        # raw_decode 失败（值被截断）时补读一块再试；已消费前缀只在
+        # 完整值之间丢弃（_discard），不影响正在解析的值的字节切片。
+        buf = ""
+        pos = 0
+        eof = False
+        f = open(self._state, encoding="utf-8")
+
+        def _fill() -> bool:
+            nonlocal buf, pos, eof
+            if eof:
+                return len(buf) - pos > 0
+            chunk = f.read(65536)
+            if not chunk:
+                eof = True
             else:
-                _, i = dec.raw_decode(text, i)
-            i = skip_ws(i)
-            if text[i] == ",":
-                i += 1
-                continue
-            if text[i] == "}":
-                break
-            raise ValueError("expected ',' or '}' at top level")
+                buf += chunk
+            return len(buf) - pos > 0
+
+        def _discard() -> None:
+            nonlocal buf, pos
+            if pos > 65536:
+                buf = buf[pos:]
+                pos = 0
+
+        def _peek() -> str:
+            nonlocal pos
+            while pos >= len(buf) and not eof:
+                if not _fill():
+                    break
+            return buf[pos] if pos < len(buf) else ""
+
+        def _skip_ws() -> None:
+            nonlocal pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf) or eof:
+                    return
+                if not _fill():
+                    return
+
+        def _raw_decode():
+            nonlocal pos
+            while True:
+                try:
+                    val, end = dec.raw_decode(buf, pos)
+                    pos = end
+                    return val
+                except json.JSONDecodeError:
+                    if eof:
+                        raise
+                    if not _fill():
+                        raise
+                    continue
+
+        try:
+            _skip_ws()
+            if _peek() != "{":
+                raise ValueError("titles.json top level is not an object")
+            pos += 1
+            while True:
+                _skip_ws()
+                ch = _peek()
+                if ch == "}":
+                    pos += 1
+                    break
+                if ch == ",":
+                    pos += 1
+                    continue
+                if ch == "":
+                    raise ValueError("unterminated top-level object")
+                key = _raw_decode()
+                _skip_ws()
+                if _peek() != ":":
+                    raise ValueError("expected ':' at top level")
+                pos += 1
+                _skip_ws()
+                if key == "titles":
+                    if _peek() != "{":
+                        raise ValueError("'titles' is not an object")
+                    pos += 1
+                    kept_bytes = 0
+                    while True:
+                        _skip_ws()
+                        tch = _peek()
+                        if tch == "}":
+                            pos += 1
+                            break
+                        if tch == "":
+                            raise ValueError("unterminated 'titles' object")
+                        tkey = _raw_decode()
+                        _skip_ws()
+                        if _peek() != ":":
+                            raise ValueError("expected ':' in 'titles'")
+                        pos += 1
+                        _skip_ws()
+                        bstart = pos
+                        brief = _raw_decode()
+                        if isinstance(brief, dict):
+                            size = len(buf[bstart:pos].encode("utf-8"))
+                            keep.append((tkey, brief, size))
+                            kept_bytes += size
+                            while keep and (len(keep) > max_n
+                                            or (budget > 0 and kept_bytes > budget)):
+                                _, _, old = keep.popleft()
+                                kept_bytes -= old
+                        else:
+                            _log.warning(
+                                "_load: dropping non-object title entry %r", tkey)
+                        _skip_ws()
+                        tch = _peek()
+                        if tch == ",":
+                            pos += 1
+                            _discard()
+                            continue
+                        if tch == "}":
+                            pos += 1
+                            break
+                        raise ValueError("expected ',' or '}' in 'titles'")
+                elif key == "orig":
+                    if _peek() != "{":
+                        raise ValueError("'orig' is not an object")
+                    pos += 1
+                    while True:
+                        _skip_ws()
+                        och = _peek()
+                        if och == "}":
+                            pos += 1
+                            break
+                        if och == "":
+                            raise ValueError("unterminated 'orig' object")
+                        okey = _raw_decode()
+                        _skip_ws()
+                        if _peek() != ":":
+                            raise ValueError("expected ':' in 'orig'")
+                        pos += 1
+                        _skip_ws()
+                        oval = _raw_decode()
+                        if isinstance(oval, str):
+                            orig[okey] = oval
+                        _skip_ws()
+                        och = _peek()
+                        if och == ",":
+                            pos += 1
+                            _discard()
+                            continue
+                        if och == "}":
+                            pos += 1
+                            break
+                        raise ValueError("expected ',' or '}' in 'orig'")
+                else:
+                    _raw_decode()
+                _discard()
+        finally:
+            f.close()
         # 条数与字节上限都已在解析时增量执行；这里只把存活的紧凑形态
         # 展开成内存完整形态（每条只展开一次，不再往返压缩）。
         titles = {k: _expand_brief(b) for k, b, _ in keep}
@@ -664,6 +721,7 @@ class Store:
                                     "redirect": bool(e.get("redirect")),
                                     "xsrc": bool(e.get("xsrc") or e.get("dduo")),
                                     "idj": bool(e.get("idj")),
+                                    "series_id": e.get("series_id", ""),
                                     "play_from": e.get("play_from", "")}
             if drop:
                 self._ep_index.pop(eg, None)
@@ -751,6 +809,7 @@ class Store:
             "redirect": one.get("redirect", False),
             "xsrc": one.get("xsrc", False),
             "idj": bool(one.get("idj")),
+            "series_id": one.get("series_id", ""),
             # >>> PRIVATE:CATVOD
             "catvod": bool(one.get("catvod")),
             # <<< PRIVATE:CATVOD
@@ -1211,6 +1270,7 @@ class Store:
                                 "headers": e.get("headers", {}), "line": ln,
                                 "index": i, "total": len(dirs),
                                 "idj": bool(e.get("idj")),
+                                "series_id": e.get("series_id", ""),
                                 "play_from": e.get("play_from", ""),
                                 "ep_title": e["title"], "title": brief.get("title", "")}
         return None
@@ -1264,6 +1324,7 @@ class Store:
                 "redirect": bool(ep.get("redirect")),
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
                 "idj": bool(ep.get("idj")),
+                "series_id": ep.get("series_id", ""),
                 # >>> PRIVATE:CATVOD
                 "catvod": bool(ep.get("catvod")),
                 # <<< PRIVATE:CATVOD
@@ -1299,6 +1360,11 @@ class Store:
         ep = eps[ep_index]
         psid = uuid.uuid4().hex
         with self._lock:
+            # P2-23：_play 只增不减、TTL 清理只在 remember_titles() 内顺带
+            # 执行。create_play() 内加条数上限（200 条），超限时删最旧。
+            if len(self._play) >= _PLAY_MAX:
+                oldest = min(self._play, key=lambda k: self._play[k].get("ts", 0))
+                self._play.pop(oldest, None)
             self._play[psid] = {
                 "url": ep["url"], "headers": ep.get("headers", {}),
                 "title": brief["title"], "ep": ep["title"], "ts": time.time()}

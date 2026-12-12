@@ -2,6 +2,8 @@
 """把在线资源（OnlineTitle 或持久化 brief dict）伪造成飞牛影视 item 结构。"""
 from __future__ import annotations
 
+import re
+
 import base64 as _b64
 
 import providers
@@ -115,6 +117,11 @@ def is_tv(b: dict) -> bool:
         if b.get("locator", {}).get("kind") == "t4" and not b.get("lines"):
             return True
         return _ep_count(b) > 0
+    # 红果等短剧源列表只带第1集占位、type_name=短剧，集数在 remarks（69集）；
+    # 不认会判 Movie 无选集墙。
+    m = re.search(r"(\d+)\s*集", str(b.get("remarks") or ""))
+    if m and int(m.group(1)) > 1:
+        return True
     return _ep_count(b) > 1
 
 

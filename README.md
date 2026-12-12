@@ -138,8 +138,7 @@ sps.py 去广告指纹（H.264 分片头识别无标记重编码广告）
 catvod.py 轻量猫源：11 站纯苹果 CMS，零运行时
 deploy/ 持久 systemd 单元 + install/uninstall
 packaging/fpk/ 飞牛应用中心 FPK 打包
-wheelhouse/ 离线安装 wheel（20 个，无网 NAS 也能装好）
-state/ titles.json / config.json / charts.json / history.json（运行时生成）
+state/ titles.json / config.json / charts.json / history.json（运行时生成，不入库）
 ```
 
 ## 使用
@@ -208,7 +207,8 @@ fork 另支持 XML 订阅源（`parse_cms_xml` 解析为同一结构，`/at/xml`
 | GET | `/v/api/ext/continue` | 继续观看（在线历史）|
 | GET | `/v/online-admin` | 管理页 |
 
-> 注意：`/v/api/ext/*` 写端点目前无鉴权门（已明确决定不加，见 CHANGELOG v1.1.0「未动」）。
+> 注意：`/v/api/ext/*` 写端点须带管理令牌（2026-12-05 起，见 AGENTS.md §10）；
+> 只读 GET 与登录接口放行，管理页本身不设登录墙。
 
 ## 选集（原生 TV UI）
 
@@ -432,7 +432,7 @@ python -m pytest tests/ -q
 官方 trim.media 升级若改动签名常量或接口结构，需要相应更新本扩展；停用即可恢复官方服务。
 - fork 待真机验证（均已在 CHANGELOG 标注）：续播三轮修复（跨线续播、真实 duration、诊断端点本身可用，
 但“修好”以真机诊断 JSON 为准）；网盘过期转存清理的删除端点形状；4K 库无图（可能与备注缺少
-4K/2160/杜比/HDR/蓝光画质信号有关）；收藏跨源碎裂与跨形态取消收藏缺口未修；`/v/api/ext/*` 写端点无鉴权门是既定现状。
+4K/2160/杜比/HDR/蓝光画质信号有关）；收藏跨源碎裂与跨形态取消收藏缺口未修；`/v/api/ext/*` 写端点自 2026-12-05 起须带管理令牌。
 - Turbo 播放竞速冻结（`_race_fastest` 与四个打分常量零改动）；冻结五项（固定线直出、零竞速秒播、
 播放中静默换线、浏览时探活、海报角标）未搬入。
 

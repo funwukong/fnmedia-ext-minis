@@ -65,6 +65,23 @@ def clear_acceptance_session() -> None:
             dev.pop("_acc_keep", None)
 
 
+def _mask_ip(ip: str) -> str:
+    """脱敏 IP（P1-D11）：IPv4 只留前三段（192.168.1.x），IPv6 只留
+    前四组，其余掩码。诊断导出外泄时不暴露完整内网地址。"""
+    s = (ip or "").strip()
+    if not s or s == "?":
+        return "?"
+    if ":" in s:
+        # IPv6：保留前四组，其余掩码。
+        groups = s.split(":")
+        kept = [g for g in groups[:4] if g]
+        return ":".join(kept) + "::x" if kept else "xxxx::x"
+    parts = s.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return ".".join(parts[:3]) + ".x"
+    return "?"
+
+
 def _ua_fp(ua: str) -> str:
     """从 UA 取稳定短指纹（bundle/版本/机型关键片段），不做哈希碰撞安全用途。"""
     s = ua or ""
@@ -200,7 +217,12 @@ def _merged_events(dev: dict) -> list[dict]:
 
 
 def snapshot() -> dict:
-    """返回给管理台的实时快照。"""
+    """返回给管理台的实时快照。
+
+    只返回设备类型 + UA 指纹（P1-D11）：原始 IP 与完整 UA 不出
+    snapshot——诊断导出外泄时不暴露内网地址与完整设备指纹。
+    管理页仍可用 masked 的 ip（192.168.1.x）与 ua 指纹区分设备。
+    """
     now = time.time()
     out = []
     with _LOCK:
@@ -209,9 +231,11 @@ def snapshot() -> dict:
                 continue
             sess = dev.get("session")
             active = bool(sess and now - sess.get("at", 0) < SESSION_TTL)
+            masked_ip = _mask_ip(dev["ip"])
             out.append({
-                "id": dev["id"], "kind": dev["kind"], "label": dev["label"],
-                "ip": dev["ip"], "ua": dev["ua"],
+                "id": f"{dev['kind']}:{masked_ip}:{_ua_fp(dev['ua'])}",
+                "kind": dev["kind"], "label": dev["label"],
+                "ip": masked_ip, "ua": _ua_fp(dev["ua"]),
                 "seen": round(dev["seen"], 1),
                 "ago": round(now - dev["seen"], 1),
                 "reqs": dev["reqs"], "errors": dev["errors"],

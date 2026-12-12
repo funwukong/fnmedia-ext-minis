@@ -19,6 +19,9 @@ item/list、item/{guid}、favorite/list 中回填，使收藏夹和「已看」�
 - 每个分区的收藏 / 已看各有 _MAX 条上限（与旧版全局上限同值）。
 - ``_fav`` / ``_watched`` 保留为属性：读写当前账号分区的两个映射，
   兼容旧测试直接读写它们的做法（无请求上下文时即全局分区）。
+- 跨源身份：记录同时以分源 guid 与规范键（history.canonical_*，
+  canon:title/movie/tv:…）双键存储，换源后收藏星标/已看不丢；
+  取消收藏双键一并删。旧记录加载时按标题补规范键别名。
 - 收藏 / 已看记录可带 "libs"：收藏时由调用方算好的归属库键列表
   （见 app._mark_extra），供收藏夹在标题 brief 已被 store 淘汰后仍能
   按库过滤；有 live brief 时以 live 判定为准，"libs" 只作兜底。
@@ -30,6 +33,10 @@ import json
 import threading
 import time
 from pathlib import Path
+
+from fnlog import get_logger as _get_logger
+
+_log = _get_logger("marks")
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "marks.json"
 _LOCK = threading.RLock()
@@ -64,6 +71,29 @@ _META_KEYS = ("title", "type", "poster", "year", "remarks",
               "ancestor_guid", "ancestor_name")
 
 
+_canon_cache: dict[str, str] = {}
+
+
+def _canon_for(guid: str, extra: dict | None = None) -> str:
+    """guid → 规范键（跨源身份）；解析不到返回空串（只走旧键）。"""
+    if extra is None and guid in _canon_cache:
+        return _canon_cache[guid]
+    try:
+        import history as _history
+        canon = _history.canonical_key_for_guid(guid) or ""
+        if canon:
+            if len(_canon_cache) > 20000:
+                _canon_cache.clear()
+            _canon_cache[guid] = canon
+            return canon
+        title = str((extra or {}).get("title") or "")
+        if title:
+            return _history.canonical_title_key(title) or ""
+    except Exception:
+        _log.debug("marks canon failed: guid=%s", guid, exc_info=True)
+    return "" 
+
+
 class Marks:
     def __init__(self):
         # {user_guid: {"favorites": {...}, "watched": {...}}}；
@@ -91,10 +121,8 @@ class Marks:
         self._bucket()["watched"] = dict(value or {})
 
     def _load(self):
-        try:
-            j = json.loads(_STATE.read_text())
-        except Exception:
-            j = {}
+        import netutil as _netutil
+        j = _netutil.read_state_json(_STATE)
         if "users" in j and isinstance(j.get("users"), dict):
             users = {}
             for u, v in j["users"].items():
@@ -113,6 +141,18 @@ class Marks:
                 "watched": dict(j.get("watched") or {}),
             }}
             self._adopted = set()
+        # 旧记录补规范键别名（跨源收藏/已看）：有标题就能算 canon:title
+        for bucket in self._users.values():
+            for kind in ("favorites", "watched"):
+                mapping = bucket.get(kind) or {}
+                for key, rec in list(mapping.items()):
+                    if key.startswith("canon:") or not isinstance(rec, dict):
+                        continue
+                    canon = rec.get("canon") or _canon_for(
+                        key, {"title": rec.get("title") or ""})
+                    if canon and canon not in mapping:
+                        rec["canon"] = canon
+                        mapping[canon] = rec
 
     def _bucket(self, user: str | None = None) -> dict[str, dict]:
         u = current_user() if user is None else str(user or "")
@@ -147,22 +187,21 @@ class Marks:
                 for kind in ("favorites", "watched"):
                     mapping = bucket.get(kind) or {}
                     if len(mapping) > _MAX:
-                        keep = sorted(mapping.values(),
-                                      key=lambda r: r.get("ts", 0),
+                        keep = sorted(mapping.items(),
+                                      key=lambda kv: kv[1].get("ts", 0),
                                       reverse=True)[:_MAX]
-                        mapping = {r["guid"]: r for r in keep}
+                        mapping = dict(keep)
                         bucket[kind] = mapping
                     if mapping:
                         entry[kind] = mapping
                 if entry:
                     users[u] = entry
-            tmp = _STATE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(
+            import netutil as _netutil
+            _netutil.write_state_json(_STATE, json.dumps(
                 {"users": users, "adopted": sorted(self._adopted)},
                 ensure_ascii=False))
-            tmp.replace(_STATE)
         except Exception:
-            pass
+            _log.warning("marks persist failed", exc_info=True)
 
     # ---- 收藏 ----
     def add_favorite(self, guid: str, extra: dict | None = None,
@@ -182,16 +221,34 @@ class Marks:
                 libs = extra.get("libs")
                 if isinstance(libs, (list, tuple)) and libs:
                     rec["libs"] = [str(k) for k in libs if k]
+            canon = _canon_for(guid, extra)
+            if canon:
+                rec["canon"] = canon
+                fav[canon] = rec
             fav[guid] = rec
             self._persist_locked()
             return True
+
+    def _remove_both(self, mapping: dict, guid: str) -> bool:
+        """删分源键 + 规范键（含同身份的其它别名），防取消后星标复活。"""
+        canon = _canon_for(guid)
+        existed = mapping.pop(guid, None) is not None
+        if canon:
+            existed = mapping.pop(canon, None) is not None or existed
+        for key in [k for k, r in mapping.items()
+                    if isinstance(r, dict)
+                    and (r.get("guid") == guid
+                         or (canon and r.get("canon") == canon))]:
+            mapping.pop(key, None)
+            existed = True
+        return existed
 
     def remove_favorite(self, guid: str, user: str | None = None) -> bool:
         if not guid:
             return False
         with _LOCK:
             fav = self._bucket(user)["favorites"]
-            existed = fav.pop(guid, None) is not None
+            existed = self._remove_both(fav, guid)
             if existed:
                 self._persist_locked()
             return existed
@@ -200,17 +257,31 @@ class Marks:
         if not guid:
             return False
         with _LOCK:
-            return guid in self._bucket(user)["favorites"]
+            fav = self._bucket(user)["favorites"]
+            if guid in fav:
+                return True
+            if not fav:
+                return False
+            canon = _canon_for(guid)
+            return bool(canon and canon in fav)
 
     def favorite_guids(self, user: str | None = None) -> set[str]:
         with _LOCK:
-            return set(self._bucket(user)["favorites"].keys())
+            return {k for k in self._bucket(user)["favorites"]
+                    if not k.startswith("canon:")}
 
     def favorite_records(self, user: str | None = None) -> list[dict]:
         with _LOCK:
-            return [dict(r) for r in sorted(
-                self._bucket(user)["favorites"].values(),
-                key=lambda r: r.get("ts", 0), reverse=True)]
+            seen: set[str] = set()
+            out = []
+            for r in sorted(self._bucket(user)["favorites"].values(),
+                            key=lambda r: r.get("ts", 0), reverse=True):
+                g = r.get("guid") or ""
+                if g in seen:
+                    continue
+                seen.add(g)
+                out.append(dict(r))
+            return out
 
     # ---- 已看 ----
     def set_watched(self, guid: str, extra: dict | None = None,
@@ -228,6 +299,10 @@ class Marks:
                 libs = extra.get("libs")
                 if isinstance(libs, (list, tuple)) and libs:
                     rec["libs"] = [str(k) for k in libs if k]
+            canon = _canon_for(guid, extra)
+            if canon:
+                rec["canon"] = canon
+                wat[canon] = rec
             wat[guid] = rec
             self._persist_locked()
             return True
@@ -237,7 +312,7 @@ class Marks:
             return False
         with _LOCK:
             wat = self._bucket(user)["watched"]
-            existed = wat.pop(guid, None) is not None
+            existed = self._remove_both(wat, guid)
             if existed:
                 self._persist_locked()
             return existed
@@ -246,16 +321,27 @@ class Marks:
         if not guid:
             return False
         with _LOCK:
-            return guid in self._bucket(user)["watched"]
+            wat = self._bucket(user)["watched"]
+            if guid in wat:
+                return True
+            if not wat:
+                return False
+            canon = _canon_for(guid)
+            return bool(canon and canon in wat)
 
     def watched_ts(self, guid: str, user: str | None = None) -> int:
         with _LOCK:
-            r = self._bucket(user)["watched"].get(guid)
+            wat = self._bucket(user)["watched"]
+            r = wat.get(guid)
+            if not r:
+                canon = _canon_for(guid)
+                r = wat.get(canon) if canon else None
             return int(r.get("ts", 0)) if r else 0
 
     def watched_guids(self, user: str | None = None) -> set[str]:
         with _LOCK:
-            return set(self._bucket(user)["watched"].keys())
+            return {k for k in self._bucket(user)["watched"]
+                    if not k.startswith("canon:")}
 
     def remember_meta(self, guid: str, meta: dict, user: str | None = None):
         """列表渲染时顺手补充元信息，供收藏夹在条目未被 store 记住时兜底。"""

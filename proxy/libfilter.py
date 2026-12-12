@@ -132,6 +132,10 @@ _KNOWN_CATALOG_CATS = frozenset((
     "jp_adult", "domestic", "europe_adult",
     "sports", "live", "kids", "opera", "music"))
 
+# 福利 cat：归属上是否决门而非并集门（见 brief_lib_keys）。
+_WELFARE_CATS = frozenset((
+    "adult", "ai_adult", "jp_adult", "domestic", "europe_adult"))
+
 
 def catalog_cat_for_type(type_name: str) -> str:
     """类型名 → 聚合分类库 cat（movie/tv/anime/variety/documentary /
@@ -225,9 +229,20 @@ def brief_lib_keys(brief: dict) -> set[str]:
 
     cat = brief.get("catalog_cat") or ""
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
-            and cat in {
-            "adult", "ai_adult", "jp_adult", "domestic", "europe_adult"}):
+            and cat in _WELFARE_CATS):
         cat = explicit_type_cat
+    # 福利否决门：福利标题只归属福利库，不再同时进独立库，否则隐藏
+    # 福利库后仍能经 standalone 门搜到/播到（P1-C1）。显式正常类型
+    # 已在上面把福利 cat 换回正常类型，这里只剩真正的福利标题。
+    # 聚合搜索 brief（无 catalog_* 字段）同样适用：route_cat 是福利
+    # 时只留福利库门，丢掉各源 standalone 门。
+    _welfare = None
+    if cat in _WELFARE_CATS:
+        _welfare = cat
+    elif route_cat in _WELFARE_CATS:
+        _welfare = route_cat
+    if _welfare:
+        return {f"catalog:{_welfare}"}
     scope = brief.get("catalog_scope") or ""
     source = brief.get("catalog_source") or ""
     if cat or scope or source:

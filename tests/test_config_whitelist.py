@@ -41,7 +41,7 @@ WHITELIST = {
     "skip_intro_enabled", "skip_intro_seconds",
     "skip_outro_enabled", "skip_outro_seconds",
     "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
-    "pan_cache_ttl_days", "update_proxy",
+    "pan_cache_ttl_days", "update_proxy", "updater_include_prerelease",
     "pansou_enabled", "pansou_url", "pansou_cloud_types",
     "pansou_src", "pansou_timeout", "pansou_limit",
     "pan_lib_enabled",
@@ -53,6 +53,8 @@ WHITELIST = {
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
     "seg_direct_enabled", "seg_direct_hosts",
     "playlist_ttl_vod", "playlist_ttl_live",
+    # 红果剧场：开关/引擎地址（空=内嵌）/解密缓存上限，管理页可写
+    "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb",
 }
 
 DEDICATED = {
@@ -90,17 +92,19 @@ NOT_WRITABLE = {
     # 令牌元数据：轮换/校验逻辑内部维护，无管理端写入口
     "admin_token_created_at", "admin_token_previous",
     "admin_token_previous_expires_at", "admin_token_grace_hours",
-    "admin_token_max_age_days",
+    "admin_token_max_age_days", "admin_setup_done",
     # 登录限流阈值：无管理端写入口，改动需改代码/默认值
     "admin_auth_max_failures", "admin_auth_lockout_seconds",
     "admin_auth_window_seconds",
+    # v1→v2 自动翻转标记（P1-B2）：迁移内部维护，用户改 acl 默认时
+    # save() 清掉，无管理端写入口
+    "acl_v2_auto",
     # P2 功能开关：只有读端门控，无管理端写入口（默认即策略）
     "source_health_enabled", "domain_heal_enabled", "auto_best_source",
     "follow_enabled", "metadata_enabled", "related_enabled",
     # 域名自愈备用表：只有 heal 端点读取，无管理端写入口
     "source_domain_backups",
-    # 红果短剧本地服务开关/地址：无管理端写入口
-    "hgdj_enabled", "hgdj_url",
+    # （红果剧场三键已移入 WHITELIST：管理页开关/地址/缓存上限）
     # TMDB元数据：默认关闭，API Key只从环境变量注入，不能通过配置接口写入。
     "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_base", "tmdb_image_base",
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
@@ -153,7 +157,11 @@ def test_defaults_fully_classified():
     # guard_native_enabled 两项默认配置。
     # 105 → 106：v1.2.13 新增 catalog_subcat_enabled；
     # 106 → 105：v1.2.30 二级卡下线，删除该键。
-    assert len(keys) == 105
+    # 105 → 106：首次登录取令牌入口新增 admin_setup_done。
+    # 106 → 107：P1-B2 新增 acl_v2_auto（v1→v2 自动翻转标记）。
+    # 107 → 108：P1-A10 新增 updater_include_prerelease（自更新是否提示预发布版）。
+    # 108 → 109：红果剧场内嵌引擎新增 hgdj_cache_max_mb（解密缓存上限）。
+    assert len(keys) == 109
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

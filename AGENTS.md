@@ -1,7 +1,8 @@
 # AGENTS.md · fnmedia-ext 工程说明
 
 > 本文件是给后续接手者（人或 AI）的仓库级说明：讲清楚「这是什么、代码怎么跑、改动要遵守什么、坑在哪」。
-> 内容基于对当前工作副本的通读与实测（2026-12-03，HEAD = v1.2.19）。
+> 内容基于对当前工作副本的通读与实测。版本号以仓库根 `VERSION` 文件为准，
+> 用例数以 CI 全量运行为准，本文件不写死具体数字（3A：写死数字会随版本漂移误导新人）。
 
 ## 1. 项目定位
 
@@ -29,7 +30,7 @@
 | `proxy/assets/drpy/` | Node sidecar 运行时（完整版）：drpy2/drpy3 引擎、`loader.mjs`、`sidecar.mjs`、`idj_host.mjs`（公开构建剥离） |
 | `proxy/assets/drpy/idj/` | idj1 插件运行时数据（完整版）：`sub/plugins.json` + `<key>.js`（公开构建剥离） |
 | `proxy/assets/admin.html` | 单文件管理页（含全部内联 JS） |
-| `tests/` | pytest 套件，169 个文件，约 1650 用例 |
+| `tests/` | pytest 套件（用例数以 CI 全量运行为准） |
 | `packaging/fpk/` | FPK 骨架：`manifest.in`、`fpkpack.py`、`build.sh`、图标、`cmd/*` 生命周期脚本 |
 | `tools/` | 构建/发布工具：`build_stage_win.py`、`public_strip.py`、`sanitize_changelog.py` |
 | `deploy/` | systemd 模板与 `install.sh`/`uninstall.sh`（源码部署路径） |
@@ -217,8 +218,15 @@ idj1 = iDuanJu 插件协议：**单文件 JS** `export default { home, category,
 
 - 页面：`/v/online-admin`（`proxy/assets/admin.html`，单文件、内联 JS，无构建步骤）。
 - 前端请求：`jget(path, timeoutMs=15000)` / `jpost(path, body)`，返回 `{code, msg, data}`，`code==0` 为成功。
-- 已知现状：`/v/api/ext/*` **写端点没有鉴权门**（历史决定，见 CHANGELOG v1.1.0「未动」）；
-  管理令牌只保护管理页本身。
+- 鉴权（2026-12-05 起）：`/v/api/ext/*` **写端点须带管理令牌**
+  （`Authorization: Bearer` 或 `x-fnmedia-admin-token` 头，后端
+  `admin_api._require_admin_write`）；登录接口与只读 GET 放行。
+  令牌首次生成时记入服务日志（仅显示一次）与 `state/config.json` 的
+  `admin_token` 字段；登录卡另有“生成令牌”首次取令牌入口（`POST
+  /v/api/ext/admin/token/setup`，仅从未成功登录过时可用，首次成功登录后
+  永久关闭），登录后“管理令牌”卡片可“显示 / 复制当前令牌”（`POST
+  /v/api/ext/admin/token/reveal`，须已登录）。此前 2026-11-09 曾决定不加鉴权，
+  已由 owner 在 2026-12-05 重新决定取代。
 - 新增页面卡片时，记得在 `switchPage("<page>")` 的钩子里补一次加载调用。
 
 ## 11. 构建与打包
@@ -362,9 +370,9 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 - 父类继承在 `catalog.resolve_leaf_cat()`；新增福利分类时同步 `_AI_ADULT_KW`/`WELFARE_CATS`/`CATALOG_GUIDS`/`vlibs.CATALOG_CAT_LABEL`/`libfilter._KNOWN_CATALOG_CATS`。
 - `ai_adult` guid 固定 `87fb57b7264f44867010a19fac71d9e4`（官方 1.2.19+ 同值），改它会让客户端旧库卡变孤儿。
 
-验证结论（v1.2.30）：全量 `1668 passed / 3 skipped / 0 failed`（Windows 必须带
+验证结论（v1.2.30）：全量通过、0 失败（Windows 必须带
 `--basetemp`，不要设 `PYTHONIOENCODING`）；真实订阅导入 42 个插件、过滤 8 个
-小说/音乐站点、0 失败。
+小说/音乐站点、0 失败。具体数字以 CI 全量运行为准。
 
 ## 17. 常用命令速查
 

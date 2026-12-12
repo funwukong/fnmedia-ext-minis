@@ -1,0 +1,11 @@
+# Dependabot（P2-8）：每周检查 GitHub Actions 与 pip 依赖更新。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"

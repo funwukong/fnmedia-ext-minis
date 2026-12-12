@@ -10,6 +10,7 @@ from __future__ import annotations
 from fastapi.responses import HTMLResponse
 from fastapi.responses import JSONResponse
 from fastapi.responses import RedirectResponse
+from fastapi import Depends
 from fastapi import Request
 from fastapi import Response
 from fastapi.responses import StreamingResponse
@@ -31,6 +32,7 @@ import features
 import fnusers as fnusersmod
 from follow import follow_list
 import hgdj as hgdjmod
+import hongguo_engine
 from hot import hot_cache
 import httpx
 import inject as inj
@@ -58,7 +60,60 @@ _log = get_logger("app")  # 与 app._log 同一 logger 对象
 
 from fastapi import APIRouter
 
-admin_router = APIRouter()
+
+def _admin_token_from_request(request: Request) -> str:
+    """从请求里取管理令牌：Authorization: Bearer <token> 优先，
+    其次 x-fnmedia-admin-token 头；永不从 query 取（会进访问日志）。"""
+    auth = request.headers.get("authorization", "")
+    if auth:
+        parts = auth.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    return (request.headers.get("x-fnmedia-admin-token", "") or "").strip()
+
+
+async def _require_admin(request: Request):
+    """校验管理令牌：失败返回 401 JSON，锁定中返回 429；成功记一次成功。
+    依赖返回 Response 时 FastAPI 直接用它作响应，不再执行端点函数。"""
+    from app import config  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    candidate = _admin_token_from_request(request)
+    ip = _admin_client_key(request)
+    limiter = _admin_limiter_from_config()
+    locked, remaining = limiter.is_locked(ip, candidate)
+    if locked:
+        return JSONResponse(
+            {"code": 429, "msg": "登录尝试过多，请稍后再试",
+             "data": {"retry_after_seconds": int(remaining) + 1}},
+            status_code=429)
+    ok, reason = config.verify_admin_token(candidate)
+    if ok:
+        limiter.record_success(ip, candidate)
+        return None
+    limiter.record_failure(ip, candidate)
+    msg = {"empty": "需要管理令牌登录",
+           "expired": "令牌已过期，请重新生成",
+           "no_token_configured": "未配置管理令牌"}.get(reason, "令牌不正确")
+    return JSONResponse({"code": 401, "msg": msg,
+                         "data": {"ok": False, "reason": reason}},
+                        status_code=401)
+
+
+async def _require_admin_write(request: Request):
+    """P0-2 写接口鉴权门（2026-12-05 owner 重新决定上锁，取代 2026-11-09
+    “不加鉴权”的决定）。GET/HEAD/OPTIONS 只读放行；登录接口放行；
+    其余方法须带有效管理令牌。"""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    if request.url.path == "/v/api/ext/admin/login":
+        return None
+    if request.url.path == "/v/api/ext/admin/token/setup":
+        # 首次登录取令牌：仅在从未成功验令时可用，端点内自行校验
+        # admin_setup_done；成功验令后该入口永久关闭。
+        return None
+    return await _require_admin(request)
+
+
+admin_router = APIRouter(dependencies=[Depends(_require_admin_write)])
 @admin_router.get("/v/api/ext/whoami")
 async def ext_whoami(request: Request):
     """回显当前请求被判定为哪种客户端，供在出问题的设备上打开管理台自检。"""
@@ -144,7 +199,7 @@ async def ext_titles_cache_clear(request: Request):
 
 def _cache_sizes() -> dict:
     """各类可清缓存的体积/条数（管理页缓存管理卡）。"""
-    from app import _AGG_BYTES_TOTAL, _search_cache, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _AGG_BYTES_TOTAL, _agg_cache_clear, _search_cache, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     out = {}
     try:
         p = store._state
@@ -237,7 +292,7 @@ async def ext_cache_memory(request: Request):
 async def ext_cache_clear(request: Request):
     """一键清除指定缓存。targets: search/charts/catalog/titles/health 的子集；
     省略或 ["all"] 清前四项（health 默认保留，避免冷启动选源退化）。"""
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, chart_cache, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, chart_cache, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     targets = body.get("targets")
     if not targets or targets == ["all"]:
@@ -245,7 +300,7 @@ async def ext_cache_clear(request: Request):
     targets = {str(t) for t in targets}
     done, need_restart = [], False
     if "search" in targets:
-        _search_cache.clear(); _AGG_CACHE.clear(); done.append("search")
+        _agg_cache_clear(); done.append("search")
     if "charts" in targets:
         try:
             chart_cache.reset(); done.append("charts")
@@ -292,10 +347,10 @@ async def ext_cache_clear(request: Request):
 
 
 # --------------------------------------------------------------- 管理令牌：状态 / 登录 / 轮换
-# 注意：admin_token 历史上只生成、从不校验；本模块只提供校验/轮换/限流
-# 检查点，不给既有 /v/api/ext/* 接口加鉴权门。用户决定（2026-11-09，
-# 仓库 owner 明确决定）：不对写接口加鉴权门——令牌此前从未向用户展示过，
-# 直接上锁会把用户锁在管理页外面。后来人不要再“补”这个缺口。
+# 2026-12-05 owner 重新决定：给 /v/api/ext/* 写接口加鉴权门（P0-2），
+# 取代 2026-11-09“不对写接口加鉴权”的决定。令牌首次生成时记入服务日志
+# （仅显示一次）与 state/config.json 的 admin_token 字段，管理页登录后
+# 可在“令牌轮换”里更换。不要再以“历史决定不加”为由拆掉这道门。
 _ADMIN_LOGIN_LIMITER = admin_authmod.LoginAttemptLimiter()
 
 
@@ -373,8 +428,10 @@ async def ext_admin_login(request: Request):
 @admin_router.post("/v/api/ext/admin/token/rotate")
 async def ext_admin_token_rotate(request: Request):
     """轮换管理令牌：旧令牌在宽限期（默认 24 小时）内仍可登录。
-    须 body {"confirm": true}。新令牌原文只在本次响应里返回一次，
-    请立即复制保存；刷新页面后不再显示原文（只显示掩码）。"""
+    须 body {"token": <当前令牌>, "confirm": true}：P0-4，轮换前必须
+    校验当前令牌，否则任何可达者凭 confirm=true 就能夺权并把主人
+    踢出管理页。新令牌原文只在本次响应里返回一次，请立即复制保存；
+    刷新页面后不再显示原文（只显示掩码）。"""
     from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     try:
         body = await request.json()
@@ -384,9 +441,60 @@ async def ext_admin_token_rotate(request: Request):
     if not isinstance(body, dict) or body.get("confirm") is not True:
         return JSONResponse({"code": 400, "msg": "轮换须显式确认（confirm=true）"},
                             status_code=400)
+    # P0-4：先验当前令牌（失败记入限流，锁定中返回 429），再轮换。
+    candidate = str((body or {}).get("token") or "")
+    ip = _admin_client_key(request)
+    limiter = _admin_limiter_from_config()
+    locked, remaining = limiter.is_locked(ip, candidate)
+    if locked:
+        return JSONResponse(
+            {"code": 429, "msg": "登录尝试过多，请稍后再试",
+             "data": {"retry_after_seconds": int(remaining) + 1}},
+            status_code=429)
+    ok, reason = config.verify_admin_token(candidate)
+    if not ok:
+        limiter.record_failure(ip, candidate)
+        msg = {"empty": "轮换须提供当前令牌",
+               "expired": "当前令牌已过期，请重新生成",
+               "no_token_configured": "未配置管理令牌"}.get(reason, "当前令牌不正确")
+        return JSONResponse({"code": 401, "msg": msg,
+                             "data": {"ok": False, "reason": reason}},
+                            status_code=401)
+    limiter.record_success(ip, candidate)
     new_token, info = config.rotate_admin_token()
     return {"code": 0, "msg": "已重新生成，旧令牌在宽限期内仍可用",
             "data": {"new_token": new_token, "token": info}}
+
+
+@admin_router.post("/v/api/ext/admin/token/reveal")
+async def ext_admin_token_reveal(request: Request):
+    """显示当前令牌原文（仅已登录者可用）：调用方须已带有效令牌
+    （路由级写接口门校验），返回的原文与调用方所持令牌相同，不扩大
+    信任边界。用于把令牌复制到另一台设备或存入密码管理器。"""
+    from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    token = str(config.read("admin_token", "") or "")
+    if not token:
+        return JSONResponse({"code": 404, "msg": "未配置管理令牌"},
+                            status_code=404)
+    return {"code": 0, "msg": "", "data": {"token": token}}
+
+
+@admin_router.post("/v/api/ext/admin/token/setup")
+async def ext_admin_token_setup(request: Request):
+    """首次登录取令牌（登录卡“生成令牌”）：仅在从未成功验令时可用，
+    返回当前令牌原文供复制。首次成功验令后永久关闭（见
+    config.admin_setup_done）。注意：关闭前的窗口期内，局域网内任何
+    能打开管理页的设备都能取到令牌——装完请立即登录一次以关闭该入口，
+    之后取令牌一律走登录后的“显示 / 复制当前令牌”。"""
+    from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    if config.read("admin_setup_done", False):
+        return JSONResponse({"code": 403, "msg": "首次登录已完成，请用已有令牌登录"},
+                            status_code=403)
+    token = str(config.read("admin_token", "") or "")
+    if not token:
+        return JSONResponse({"code": 404, "msg": "未配置管理令牌"},
+                            status_code=404)
+    return {"code": 0, "msg": "", "data": {"token": token}}
 
 
 @admin_router.get("/v/api/ext/config/export")
@@ -624,12 +732,36 @@ async def ext_acceptance_report(request: Request):
 @admin_router.get("/v/api/ext/status")
 async def ext_status(request: Request):
     from app import BUILD_LABEL, _background_task_history, _background_task_snapshot, _catalog_poster_metrics, app, chart_cache, config, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from config_export import redact
     overrides = config.read("source_priority") or {}
     priorities = {s["id"]: providers.source_priority(s, overrides)
                   for s in config.all_sources()}
+    # P1-A5：fail-open 显性告警——身份识别失败时虚拟库默认全部可见，
+    # 静默放开。status 里直接给出 DB 健康与当前默认，管理页据此告警；
+    # 一键收紧走 ext_set_config 把 acl_default_visible/acl_default_online
+    # 设 False（已有开关，无需新接口）。
+    try:
+        import fnusers as _fnusers
+        _id_health = _fnusers.identity_health()
+    except Exception:
+        _log.debug("ext_status identity_health failed", exc_info=True)
+        _id_health = {"db_ok": False, "known_users": 0,
+                      "reason": "身份模块加载失败"}
+    _fail_open = bool(config.read("acl_default_visible", True)) or \
+        bool(config.read("acl_default_online", True))
     return {"ok": True,
             "build": BUILD_LABEL,
-            "config": {k: v for k, v in config.get().items() if k != "admin_token"},
+            "identity": _id_health,
+            "fail_open_warning": (
+                "身份识别不可用，虚拟库/在线搜索按 fail-open 默认全部可见"
+                if not _id_health.get("db_ok") and _fail_open else ""),
+            "fail_open_defaults": {
+                "acl_default_visible": bool(config.read("acl_default_visible", True)),
+                "acl_default_online": bool(config.read("acl_default_online", True))},
+            # P0-3：状态接口须脱敏后返回。旧实现只排除 admin_token 一个键，
+            # 仍会泄露宽限期内的旧令牌 admin_token_previous 与带账号密码的
+            # 代理 URL（update_proxy/subscription_proxy/source_proxy）。
+            "config": redact(config.get()),
             "source_priority": priorities,
             "cached_titles": len(store._titles),
             "hot": hot_cache.status(),
@@ -644,7 +776,12 @@ async def ext_status(request: Request):
             "tmdb": {"enabled": bool(config.read("tmdb_enabled", False)),
                      "api_key_configured": bool(os.environ.get("TMDB_API_KEY")),
                      "language": config.read("tmdb_language", "zh-CN"),
-                     "timeout": config.read("tmdb_timeout", 5)}}
+                     "timeout": config.read("tmdb_timeout", 5)},
+            "sidecar": __import__("drpy").sidecar_stats(),
+            "hgdj": {"enabled": hgdjmod.enabled(),
+                     "embedded": hgdjmod.embedded_mode(),
+                     "library_total": hgdjmod.total(),
+                     "engine": hongguo_engine.status()}}
 
 
 @admin_router.get("/v/api/ext/diag/resume")
@@ -761,10 +898,24 @@ async def ext_source_heal(request: Request):
     import httpx as _httpx
 
     def _fetch(url: str):
-        # 保留 verify=False：待自愈的源 API 由用户任意配置，常为自签/IP/
-        # 证书链不完整的自建源；自愈只判 200 + 正常页面，不带任何凭据。
-        with _httpx.Client(timeout=12, verify=False, trust_env=False) as c:
-            r = c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+        # 先 verify=True；自签/IP/证书链不完整的自建源会报 SSL 错，
+        # 此时退回 verify=False 再试一次（P1-D9：verify=False 只在
+        # 安全校验失败时启用，不再无条件关闭校验）。
+        # 自愈只判 200 + 正常页面，不带任何凭据。
+        import ssl as _ssl
+        with _httpx.Client(timeout=12, verify=True, trust_env=False) as c:
+            try:
+                r = c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            except _httpx.ConnectError as exc:
+                _ctx = getattr(exc, "__context__", None)
+                _ssl_err = isinstance(_ctx, _ssl.SSLError) or \
+                    "certificate" in str(exc).lower() or "ssl" in str(exc).lower()
+                if not _ssl_err:
+                    raise
+                _log.debug("heal fetch SSL 校验失败，退回 verify=False: %s", url)
+                with _httpx.Client(timeout=12, verify=False,
+                                   trust_env=False) as c2:
+                    r = c2.get(url, headers={"User-Agent": "Mozilla/5.0"})
             return r.status_code, r.text
 
     # fetch 是同步 httpx.Client（单个候选最长阻塞 12s、候选可多个）。
@@ -819,15 +970,15 @@ async def ext_update_status(request: Request):
 @admin_router.post("/v/api/ext/update/now")
 async def ext_update_now(request: Request):
     # 仅管理台显式触发；下载校验后交给 fnOS 应用中心正规升级（会短暂重启服务）。
-    # 该动作具备系统级副作用，要求显式确认 + 自定义头（跨站简单请求无法携带，
-    # 起到 CSRF 防护作用）；只读的检查/状态接口不加此限制。
+    # P0-2：鉴权由路由级写接口门统一负责（须带有效管理令牌），旧的
+    # x-fnmedia-admin 自定义头是可伪造的静态值，不再作为凭证。
     from app import app  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     try:
         body = await request.json()
     except Exception:
         _log.debug("ext_update_now failed", exc_info=True)
         body = {}
-    if request.headers.get("x-fnmedia-admin") != "1" or body.get("confirm") is not True:
+    if body.get("confirm") is not True:
         return JSONResponse({"code": 403,
                              "msg": "需要在管理页显式确认后才能执行更新"},
                             status_code=403)
@@ -1028,6 +1179,29 @@ async def ext_hot_refresh(request: Request):
     return {"code": 0, "msg": "", "data": chart_cache.status()}
 
 
+@admin_router.post("/v/api/ext/hgdj/diagnose")
+async def ext_hgdj_diagnose(request: Request):
+    """红果环境全通检测：开关/Node/引擎/上游列表/剧集/取流逐项实测。"""
+    checks = await hgdjmod.diagnose()
+    return {"code": 0, "msg": "", "data": {"checks": checks,
+                                           "engine": hongguo_engine.status()}}
+
+
+@admin_router.post("/v/api/ext/hgdj/install-node")
+async def ext_hgdj_install_node(request: Request):
+    """一键补装 Node（下载官方 LTS 到 state，不依赖应用中心）。"""
+    state = await hongguo_engine.install_node()
+    return {"code": 0, "msg": "", "data": state}
+
+
+@admin_router.post("/v/api/ext/hgdj/refresh")
+async def ext_hgdj_refresh(request: Request):
+    """强制重新建库（片单扩容后手动触发，不等 TTL）。"""
+    hgdjmod.invalidate_config_cache()
+    hgdjmod.kick_refresh(force=True)
+    return {"code": 0, "msg": "", "data": {"library_total": hgdjmod.total()}}
+
+
 @admin_router.get("/v/api/ext/online")
 async def ext_online(q: str = "", limit: int = 200):
     from app import app, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
@@ -1059,7 +1233,7 @@ async def ext_config_restore_preview(request: Request):
 
 @admin_router.post("/v/api/ext/config/restore")
 async def ext_config_restore(request: Request):
-    from app import (_AGG_CACHE, _search_cache, _schedule_routes_refresh,
+    from app import (_agg_cache_clear, _AGG_CACHE, _search_cache, _schedule_routes_refresh,
                      app, chart_cache, catalog, config)  # noqa: E402
     from config_export import apply_restore
     try:
@@ -1069,8 +1243,7 @@ async def ext_config_restore(request: Request):
     data = apply_restore(config, body.get("document") or body,
                          confirm=body.get("confirm") is True)
     if data.get("ok") and data.get("applied"):
-        _search_cache.clear()
-        _AGG_CACHE.clear()
+        _agg_cache_clear()
         try:
             chart_cache.reset()
             catalog.reset()
@@ -1115,7 +1288,7 @@ async def ext_get_config(request: Request):
 
 @admin_router.post("/v/api/ext/config")
 async def ext_set_config(request: Request):
-    from app import HOT_DEFAULT_TITLE, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, chart_cache, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import HOT_DEFAULT_TITLE, _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, chart_cache, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     allowed = {
         "extension_enabled",
@@ -1125,6 +1298,7 @@ async def ext_set_config(request: Request):
         "catalog_library_enabled",
         "t4_library_enabled",
         "welfare_library_enabled",
+        "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb",  # 红果剧场
         "prefer_quality_source",
         "line_fastest", "line_fastest_max", "line_fastest_timeout",
         "line_fastest_prefer", "line_autofail", "fixed_line_direct",
@@ -1152,11 +1326,27 @@ async def ext_set_config(request: Request):
         "auto_cache_clear_enabled",  # 运行缓存自动定时清理
         "auto_cache_clear_hours",  # 自动清理间隔（小时）
         "source_user_order",  # 用户拖拽顺序（source_id 列表）
+        # 高级设置（原无 UI 的开关，管理页高级设置卡）
+        "follow_enabled", "source_health_enabled", "domain_heal_enabled",
+        "metadata_enabled", "related_enabled",
+        "tmdb_enabled", "tmdb_language", "tmdb_timeout",
     }
     # >>> PRIVATE:CATVOD
     allowed.add("pan_lib_enabled")
     # <<< PRIVATE:CATVOD
     patch = {k: v for k, v in body.items() if k in allowed}
+    for _bk in ("follow_enabled", "source_health_enabled",
+                "domain_heal_enabled", "metadata_enabled",
+                "related_enabled", "tmdb_enabled"):
+        if _bk in patch:
+            patch[_bk] = bool(patch[_bk])
+    if "tmdb_language" in patch:
+        patch["tmdb_language"] = str(patch["tmdb_language"] or "zh-CN").strip()[:16] or "zh-CN"
+    if "tmdb_timeout" in patch:
+        try:
+            patch["tmdb_timeout"] = max(1, min(30, int(float(patch["tmdb_timeout"]))))
+        except (TypeError, ValueError):
+            patch.pop("tmdb_timeout", None)
     if "extension_enabled" in patch:
         patch["extension_enabled"] = bool(patch["extension_enabled"])
     if "prewarm_mode" in patch:
@@ -1164,15 +1354,35 @@ async def ext_set_config(request: Request):
         patch["prewarm_mode"] = "persist" if str(patch["prewarm_mode"]) == "persist" else "realtime"
     if "hot_library_title" in patch:
         patch["hot_library_title"] = str(patch["hot_library_title"]).strip()[:20] or HOT_DEFAULT_TITLE
+    # 非法 hot_* 输入直接 500 的防护（P1-B13）：四处 int() 原先无 try，
+    # 传 "abc" 会抛错且本次全部合法键一并失败。非法值剔除并记入
+    # ignored_keys 回显，其余合法键照常保存。
+    _dropped: list[str] = []
     if "hot_limit" in patch:
-        patch["hot_limit"] = max(60, min(800, int(patch["hot_limit"])))
+        try:
+            patch["hot_limit"] = max(60, min(800, int(patch["hot_limit"])))
+        except (TypeError, ValueError):
+            _dropped.append("hot_limit")
+            patch.pop("hot_limit", None)
     if "hot_per_source" in patch:
-        patch["hot_per_source"] = max(20, min(240, int(patch["hot_per_source"])))
+        try:
+            patch["hot_per_source"] = max(20, min(240, int(patch["hot_per_source"])))
+        except (TypeError, ValueError):
+            _dropped.append("hot_per_source")
+            patch.pop("hot_per_source", None)
     if "hot_pages_per_source" in patch:
-        patch["hot_pages_per_source"] = max(1, min(10, int(patch["hot_pages_per_source"])))
+        try:
+            patch["hot_pages_per_source"] = max(1, min(10, int(patch["hot_pages_per_source"])))
+        except (TypeError, ValueError):
+            _dropped.append("hot_pages_per_source")
+            patch.pop("hot_pages_per_source", None)
     if "hot_refresh_interval" in patch:
-        patch["hot_refresh_interval"] = max(1 * 3600, min(24 * 3600,
-                                                          int(patch["hot_refresh_interval"])))
+        try:
+            patch["hot_refresh_interval"] = max(1 * 3600, min(24 * 3600,
+                                                              int(patch["hot_refresh_interval"])))
+        except (TypeError, ValueError):
+            _dropped.append("hot_refresh_interval")
+            patch.pop("hot_refresh_interval", None)
     if "main_ready_budget" in patch:
         # 实时读取 + 夹取 [0.8, 2.8]：非法值回落 2.4（见 config.clamp_main_ready_budget）
         patch["main_ready_budget"] = cfgmod.clamp_main_ready_budget(
@@ -1254,7 +1464,7 @@ async def ext_set_config(request: Request):
         _profile = str(patch["cache_budget_profile"] or "").strip().lower()
         patch["cache_budget_profile"] = (
             _profile if _profile in cfgmod.CACHE_BUDGET_PROFILES
-            or _profile == "custom" else "standard")
+            or _profile in ("custom", "auto") else "standard")
     for _mb_key in cfgmod.CACHE_BUDGET_KEYS:
         if _mb_key in patch:
             patch[_mb_key] = cfgmod.clamp_cache_budget_mb(
@@ -1282,6 +1492,17 @@ async def ext_set_config(request: Request):
         patch["t4_library_enabled"] = bool(patch["t4_library_enabled"])
     if "welfare_library_enabled" in patch:
         patch["welfare_library_enabled"] = bool(patch["welfare_library_enabled"])
+    if "hgdj_enabled" in patch:
+        patch["hgdj_enabled"] = bool(patch["hgdj_enabled"])
+    if "hgdj_url" in patch:
+        patch["hgdj_url"] = str(patch["hgdj_url"] or "").strip()[:200]
+    if "hgdj_cache_max_mb" in patch:
+        try:
+            patch["hgdj_cache_max_mb"] = max(
+                0, min(102400, int(patch["hgdj_cache_max_mb"])))
+        except (TypeError, ValueError):
+            _dropped.append("hgdj_cache_max_mb")
+            patch.pop("hgdj_cache_max_mb", None)
     if "extension_enabled" in patch:
         patch["extension_enabled"] = bool(patch["extension_enabled"])
     if "prefer_quality_source" in patch:
@@ -1331,8 +1552,14 @@ async def ext_set_config(request: Request):
                 if isinstance(ch.get("adult"), bool):
                     cur[sid]["adult"] = ch["adult"] and bool(cur[sid].get("standalone"))
         patch["sources"] = list(cur.values())
-    config.save(patch)
-    _search_cache.clear(); _AGG_CACHE.clear()
+    # 回显被忽略的键（P1-B5）：不在 allowed 集里的 body 键、非法 hot_*
+    # 被剔除的键、save() 丢弃的未知键，避免“保存成功但不生效”的假象。
+    _ignored = sorted({k for k in body.keys() if k not in allowed and k != "sources"}
+                      | set(_dropped))
+    _save_result = config.save(patch)
+    if isinstance(_save_result, dict):
+        _ignored = sorted(set(_ignored) | set(_save_result.get("ignored") or []))
+    _agg_cache_clear()
     if patch.get("extension_enabled") is True:
         # 开启后要重建分类路由并刷新榜单，两者都是网络操作（单次最长 90s/60s）。
         # 不能放在请求路径里同步等待：管理页按钮会挂到两分半、超时后前端误判失败。
@@ -1371,7 +1598,14 @@ async def ext_set_config(request: Request):
         # 扩展库独立开关切换 → 立即重建分类路由（开=补建 ADULT 池，关=清掉），
         # 否则打开开关后扩展库卡要等下次路由过期才出现。
         _schedule_routes_refresh()
-    return {"code": 0, "msg": "saved"}
+    if {"hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb"} & patch.keys():
+        # 红果剧场：开=拉起内嵌引擎并后台建库；关=停引擎；
+        # 改缓存上限需重启引擎才生效（环境变量注入）。
+        hgdjmod.invalidate_config_cache()
+        if "hgdj_cache_max_mb" in patch and hgdjmod.embedded_mode():
+            hongguo_engine.stop()
+        hgdjmod.kick_refresh(force=bool(patch.get("hgdj_enabled")))
+    return {"code": 0, "msg": "saved", "ignored_keys": _ignored}
 
 
 @admin_router.post("/v/api/ext/subscription-proxy")
@@ -1411,13 +1645,13 @@ async def ext_set_subscription_proxy(request: Request):
 
 @admin_router.post("/v/api/ext/junk-keywords")
 async def ext_junk_keywords(request: Request):
-    from app import _AGG_CACHE, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     if body.get("reset"):
         kws = config.reset_junk_keywords()
     else:
         kws = config.set_junk_keywords(body.get("keywords", []))
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     return {"code": 0, "msg": "saved", "data": {"junk_keywords": kws}}
 
 
@@ -1496,14 +1730,14 @@ def _schedule_routes_refresh():
 
 @admin_router.post("/v/api/ext/source/add")
 async def ext_source_add(request: Request):
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     ok, info = config.add_source(body.get("name", ""), body.get("api", ""),
                                  bool(body.get("enabled", True)),
                                  bool(body.get("standalone", False)))
     if not ok:
         return JSONResponse({"code": 400, "msg": info}, status_code=400)
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     if body.get("standalone"):
         _schedule_routes_refresh()
     return {"code": 0, "msg": "added", "data": {"id": info}}
@@ -1575,21 +1809,21 @@ async def ext_source_adult(request: Request):
 
 @admin_router.post("/v/api/ext/source/delete")
 async def ext_source_delete(request: Request):
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     ok, info = config.remove_source(body.get("id", ""))
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     _schedule_routes_refresh()
     return {"code": 0, "msg": "deleted"}
 
 
 @admin_router.post("/v/api/ext/source/restore")
 async def ext_source_restore(request: Request):
-    from app import _AGG_CACHE, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     config.restore_builtin()
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     return {"code": 0, "msg": "restored"}
 
 
@@ -1611,7 +1845,7 @@ async def ext_source_refresh(request: Request):
       routes       catalog 重建结果（分类数、耗时）
       elapsed_ms   整体耗时
     """
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401
     t0 = time.perf_counter()
     try:
         body = await request.json()
@@ -1632,12 +1866,12 @@ async def ext_source_refresh(request: Request):
     # 2) 清缓存：配置变了，旧的搜索结果/聚合结果一律不再可信。
     cleared = {}
     try:
-        _search_cache.clear()
+        _agg_cache_clear()
         cleared["search"] = True
     except Exception:  # noqa: BLE001
         cleared["search"] = False
     try:
-        _AGG_CACHE.clear()
+        _agg_cache_clear()
         cleared["agg"] = True
     except Exception:  # noqa: BLE001
         cleared["agg"] = False
@@ -1959,7 +2193,8 @@ def _is_pure_cms(s: dict) -> bool:
 
 
 # ---------------- CMS 源导入 / 导出（移植上游 v0.2.69） ----------------
-@admin_router.get("/v/api/ext/source/export")
+@admin_router.get("/v/api/ext/source/export",
+                  dependencies=[Depends(_require_admin)])
 async def ext_source_export():
     """导出纯 CMS 源为可移植 JSON（只含名称/接口/启用/独立库/非过滤等通用字段，
     不含 id/内置标记，便于跨设备导入；jar/小雅等不属本页范围）。"""
@@ -1997,7 +2232,7 @@ async def ext_source_export():
 @admin_router.post("/v/api/ext/source/import-idj")
 async def ext_import_idj(request: Request):
     """导入 idj1 插件订阅或 .idjplugin 整包。"""
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache
     import idj as idjmod
     body = await request.json()
     try:
@@ -2007,13 +2242,15 @@ async def ext_import_idj(request: Request):
         elif body.get("text"):
             text = str(body["text"])
             if text.lstrip().startswith("{"):
-                obj = json.loads(text)
+                obj = idjmod._loads_json(text, "粘贴/上传内容")
                 if isinstance(obj, dict) and "plugins" in obj:
                     res = await asyncio.to_thread(
                         idjmod.import_subscription, "", text=text)
                 else:
+                    # 文件上传时带文件名，manifest 无 name 时作显示名兜底
                     res = {"items": await asyncio.to_thread(
-                        idjmod.import_bundle, text)}
+                        idjmod.import_bundle, text,
+                        str(body.get("name") or "").strip()[:60])}
             else:
                 res = await asyncio.to_thread(
                     idjmod.import_subscription, "", text=text)
@@ -2021,7 +2258,7 @@ async def ext_import_idj(request: Request):
             return JSONResponse({"code": 400, "msg": "需提供 url 或 text"}, status_code=400)
         rows = idjmod.remote_sources()
         result = cfgmod.config.import_idj_sources(rows)
-        _search_cache.clear(); _AGG_CACHE.clear(); _schedule_routes_refresh()
+        _agg_cache_clear(); _schedule_routes_refresh()
         return {"code": 0, "msg": "", "data": {"import": res, "sources": result}}
     except Exception as exc:
         _log.debug("ext_import_idj failed", exc_info=True)
@@ -2030,9 +2267,100 @@ async def ext_import_idj(request: Request):
 
 @admin_router.get("/v/api/ext/idj/status")
 async def ext_idj_status():
-    """已安装 idj1 插件列表（含未启用），供管理页展示/启停。"""
+    """已安装 idj1 插件列表（含未启用）+ 已保存订阅源，供管理页展示。"""
     import idj as _idjmod
-    return {"code": 0, "msg": "", "data": {"plugins": _idjmod.remote_status()}}
+    plugins = _idjmod.remote_status()
+    return {"code": 0, "msg": "", "data": {
+        "plugins": plugins,
+        "subscriptions": _idjmod.subscriptions(),
+        "standalone_count": sum(1 for p in plugins if p.get("standalone")),
+    }}
+
+
+@admin_router.post("/v/api/ext/idj/subscription-update")
+async def ext_idj_subscription_update(request: Request):
+    """一键更新已保存的订阅源（body.url 指定单个，空则全部）。"""
+    from app import _agg_cache_clear, _schedule_routes_refresh
+    import idj as idjmod
+    body = await request.json() or {}
+    url = str(body.get("url") or "").strip()
+    urls = [url] if url else [s["url"] for s in idjmod.subscriptions()]
+    if not urls:
+        return JSONResponse(
+            {"code": 400, "msg": "没有已保存的订阅源，先按 URL 导入一次"},
+            status_code=400)
+    results = []
+    for u in urls:
+        try:
+            res = await asyncio.to_thread(idjmod.import_subscription, u)
+            results.append({"url": u, "ok": True, "import": res})
+        except Exception as exc:  # noqa: BLE001 单个订阅失败不影响其余
+            _log.debug("ext_idj_subscription_update failed: %s", u,
+                       exc_info=True)
+            results.append({"url": u, "ok": False, "error": str(exc)[:200]})
+    rows = idjmod.remote_sources()
+    result = cfgmod.config.import_idj_sources(rows)
+    _agg_cache_clear(); _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"results": results,
+                                           "sources": result}}
+
+
+@admin_router.post("/v/api/ext/idj/subscription-remove")
+async def ext_idj_subscription_remove(request: Request):
+    """删除一条订阅源记录（不删已装插件）。"""
+    body = await request.json() or {}
+    import idj as _idjmod
+    if not _idjmod.remove_subscription(str(body.get("url") or "")):
+        return JSONResponse({"code": 400, "msg": "未知订阅源"},
+                            status_code=400)
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.post("/v/api/ext/idj/bulk-toggle")
+async def ext_idj_bulk_toggle(request: Request):
+    """批量启停：{keys:[...], enabled} 或 {scope:"unhealthy", enabled:false}。"""
+    body = await request.json() or {}
+    import idj as _idjmod
+    if str(body.get("scope") or "") == "unhealthy":
+        keys = _idjmod.unhealthy_keys()
+    else:
+        keys = [str(k) for k in (body.get("keys") or []) if str(k or "")]
+    if not keys:
+        return {"code": 0, "msg": "", "data": {"done": 0, "failed": []}}
+    data = _idjmod.bulk_set_enabled(keys, bool(body.get("enabled")))
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/idj/health-probe")
+async def ext_idj_health_probe(request: Request):
+    """健康探测：逐个插件 search 探活（总预算 90 秒，探不完的跳过）。"""
+    body = await request.json() or {}
+    import idj as _idjmod
+    keys = [str(k) for k in (body.get("keys") or []) if str(k or "")] or None
+    data = await asyncio.to_thread(_idjmod.health_probe, keys)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/idj/dedupe")
+async def ext_idj_dedupe():
+    """清理同插件 id 的重复份（旧版升版遗留），每组保留一份。"""
+    import idj as _idjmod
+    data = _idjmod.dedupe_existing()
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/idj/standalone-clear")
+async def ext_idj_standalone_clear():
+    """一键取消全部 idj 独立库标记。"""
+    import idj as _idjmod
+    data = _idjmod.clear_standalone()
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": data}
 
 
 @admin_router.post("/v/api/ext/idj/remote-toggle")
@@ -2062,7 +2390,7 @@ async def ext_idj_remote_remove(request: Request):
 async def ext_source_import_file(request: Request):
     """从导出的 JSON（或含 sources 数组的兼容结构）批量导入纯 CMS 源。
     自动去重（按规范化 API），返回新增/跳过计数；jar/爬虫条目忽略并计数。"""
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     raw = body.get("sources")
     if raw is None and isinstance(body.get("data"), dict):
@@ -2123,7 +2451,7 @@ async def ext_source_import_file(request: Request):
                     pass
         else:
             skipped += 1
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     if added or idj_report.get("added") or idj_report.get("updated"):
         _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"added": added, "skipped": skipped,
@@ -2135,7 +2463,7 @@ async def ext_source_import_file(request: Request):
 async def ext_source_update(request: Request):
     """编辑资源站名称 / 订阅(API)链接。自定义源可改链接（id 随地址哈希重建），
     内置源仅允许改名。改后清搜索缓存并刷新海量库路由。"""
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     body = await request.json()
     sid = str(body.get("id", ""))
     cur = next((s for s in config.all_sources() if s["id"] == sid), None)
@@ -2150,7 +2478,7 @@ async def ext_source_update(request: Request):
         return JSONResponse({"code": 500, "msg": str(exc)}, status_code=500)
     if not ok:
         return JSONResponse({"code": 400, "msg": info}, status_code=400)
-    _search_cache.clear(); _AGG_CACHE.clear()
+    _agg_cache_clear()
     _schedule_routes_refresh()
     return {"code": 0, "msg": "ok", "data": {"id": info}}
 
@@ -2162,7 +2490,7 @@ async def ext_import_tvbox(request: Request):
     入参：{url?} 或 {text?}，外加 standalone（可选）。对候选源做轻量探测，
     CMS 探测通过后导入；T4 只登记来源，不预运行插件。
     """
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     import tvbox as tvboxmod
     body = await request.json()
     standalone = bool(body.get("standalone"))
@@ -2236,7 +2564,7 @@ async def ext_import_tvbox(request: Request):
             break
     t4_report = config.import_t4_sources(t4_candidates)
     if added_names or t4_report["added"]:
-        _search_cache.clear(); _AGG_CACHE.clear()
+        _agg_cache_clear()
         if standalone:
             _schedule_routes_refresh()
         else:
@@ -2266,7 +2594,7 @@ async def ext_import_subscription(request: Request):
       - 其余爬虫 / 网盘 / 直播：跳过并给出原因。
     返回分类报告。
     """
-    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import _agg_cache_clear, _AGG_CACHE, _schedule_routes_refresh, _search_cache, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     import tvbox as tvboxmod
     body = await request.json()
     standalone = bool(body.get("standalone"))
@@ -2398,7 +2726,7 @@ async def ext_import_subscription(request: Request):
 
     if cms_added or t4_report["added"] \
             or (drpy_report and drpy_report.get("added")):
-        _search_cache.clear(); _AGG_CACHE.clear()
+        _agg_cache_clear()
         _schedule_routes_refresh()
 
     # 订阅登记（移植上游 beta.3，B8）：url 导入成功后记入刷新调度，失败保留旧源；
@@ -2565,7 +2893,8 @@ import catvod as _catvod
 
 def _catvod_gate():
     return None
-@admin_router.get("/v/api/ext/catvod/credentials")
+@admin_router.get("/v/api/ext/catvod/credentials",
+                  dependencies=[Depends(_require_admin)])
 async def catvod_credentials_get():
     from app import app  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     return JSONResponse({"code": 0, "msg": "",

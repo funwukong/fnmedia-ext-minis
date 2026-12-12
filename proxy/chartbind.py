@@ -58,7 +58,6 @@ class ChartBindStore:
         self._data: dict[str, dict] = {}
         self._bytes = 0  # 当前落盘字节估算（运行值）
         self._dirty = False
-        self._flush_at = 0.0
         self._flusher: threading.Timer | None = None
         self.load()
 
@@ -105,12 +104,14 @@ class ChartBindStore:
             pass
 
     def _schedule_flush_locked(self) -> None:
+        # P2-20：_flush_at 是死变量（除赋值外无任何读取），已有计时器时
+        # 只更新它从不重置，计时器仍按旧时间触发。现每次变脏都取消旧
+        # 计时器、重建一个，防抖语义才真实成立。
         self._dirty = True
-        now = time.monotonic()
         if self._flusher is not None:
-            self._flush_at = now + _FLUSH_DEBOUNCE  # 顺延，合并写
-            return
-        self._flush_at = now + _FLUSH_DEBOUNCE
+            # Timer.cancel() 不抛错（已触发的计时器取消为 no-op），无需 try。
+            self._flusher.cancel()
+            self._flusher = None
 
         def _fire():
             with self._lock:
@@ -194,6 +195,12 @@ class ChartBindStore:
 
     def clear(self) -> None:
         with self._lock:
+            # P2-20：取消待触发计时器，否则 clear() 后计时器回调可能
+            # 把已清空前的数据再写回。
+            if self._flusher is not None:
+                # Timer.cancel() 不抛错，无需 try。
+                self._flusher.cancel()
+                self._flusher = None
             self._data.clear()
             self._bytes = 0
             self._dirty = True
