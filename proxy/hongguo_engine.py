@@ -364,6 +364,8 @@ def status() -> dict:
         "cache_max_mb": cache_max_mb(),
         "last_error": _last_error,
         "node_install": dict(_node_install),
+        "resolver_alive": bool(_resolver_proc and _resolver_proc.poll() is None),
+        "loadavg": [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else [],
     }
 
 
