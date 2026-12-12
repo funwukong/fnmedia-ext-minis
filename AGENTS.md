@@ -386,3 +386,26 @@ python tools/public_strip.py <copy-dir>
 ```
 
 > `public_strip.py` 会**直接删除**目标目录里的私有文件，永远不要对仓库本体执行。
+
+## 18. 红果剧场（官方路线，v1.3.0）
+
+- 架构与官方一致：内嵌 Node 内核（hongguo-web，127.0.0.1:18099，compat/compat-tc）
+  → resolver（127.0.0.1:18821，MacCMS provide/vod）→ 普通 CMS 源 + 独立库。
+  不要再走自建虚拟库逐入口补丁；`hgdj_enabled()` 恒 False，hgdj.py 只剩开关/诊断/建库统计。
+- 播放必须带 `mode=hls`（hls_race 解析时追加）：红果全 HEVC，Web/App 直出 MP4 解不了，
+  靠 compat-tc 转 H.264 HLS。转码单并发、限线程、nice 低优先级；ARM 用 ultrafast。
+- 列表只带第 1 集占位，集数在 remarks；`inject.is_tv` 认「N集」判剧集，否则无选集墙。
+- resolver 挂了在引擎健康检查时自动拉起；状态含 resolver_alive/loadavg。
+- 需 NAS Node.js v24；node 探测走 `node_runtime.py`（v24 优先 + 实跑验证，坏版本跳过）。
+
+## 19. CPU 与并发纪律
+
+- 建库探测并发已下调（PROBE_CONCURRENCY=6）；转码/建库/搜索竞速同时跑时播放优先。
+- sidecar 队列有截止时间快速失败；idj 搜索不竞速、只显示可播线路（用户定规）。
+
+## 20. 发布与测试包
+
+- 测试包文件名不带版本号（fnmedia-ext-test.fpk），不为测试升 VERSION/写 CHANGELOG，
+  包内构建戳保留。
+- 正式版才升 VERSION + 打 tag + Release 附 FPK 与 .sha256（updater 强制校验）。
+- 管理页文案保持精简：说明一句话，诊断只给结论不给原始字典。
