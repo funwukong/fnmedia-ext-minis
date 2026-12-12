@@ -34,7 +34,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
       fail-fast: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -60,7 +60,7 @@ jobs:
     needs: test
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # tag 与 VERSION 一致性校验：必须在打包/发布之前。tag push 时校验真实
       # tag；dispatch 且 publish=true 时校验由 VERSION 派生的 tag（即校验
@@ -130,7 +130,7 @@ jobs:
     needs: test
     if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.public == true }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 与 full job 相同的 tag/VERSION 校验（见 full job 注释）。
       - name: 校验 tag 与 VERSION 一致
