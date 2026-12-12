@@ -2,5 +2,5 @@
 # 完整传递依赖见 requirements.lock；升级时先改这里，再重新生成 lock。
 fastapi==0.162.2
 uvicorn==0.54.0
-httpx==0.28.1
+httpx==0.29.0
 wasmtime==49.0.0
