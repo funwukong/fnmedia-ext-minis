@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: 安装测试依赖
@@ -84,7 +84,7 @@ jobs:
           [ "${ACTUAL}" = "${EXPECTED}" ] || { echo "ERROR: fnpack sha256 不一致: 实际 ${ACTUAL}，期望 ${EXPECTED}（见 packaging/fpk/fnpack.sha256）" >&2; exit 1; }
           echo "fnpack sha256 OK: ${ACTUAL}"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -152,7 +152,7 @@ jobs:
           [ "${ACTUAL}" = "${EXPECTED}" ] || { echo "ERROR: fnpack sha256 不一致: 实际 ${ACTUAL}，期望 ${EXPECTED}（见 packaging/fpk/fnpack.sha256）" >&2; exit 1; }
           echo "fnpack sha256 OK: ${ACTUAL}"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
