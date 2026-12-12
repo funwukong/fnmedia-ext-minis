@@ -201,7 +201,7 @@ def episode_duration(ep: dict | None, b: dict | None = None) -> int:
             try:
                 import store as _st
                 b = _st.store.get_title_by_guid(ep.get("online_guid", "")) or {}
-            except Exception:
+            except (ImportError, AttributeError, KeyError, TypeError):
                 _log.debug("episode_duration failed: ep=%s", ep, exc_info=True)
                 b = {}
         if b:

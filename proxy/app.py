@@ -2963,13 +2963,6 @@ class _ViewerCtx:
         xk = self._xlib_map().get(guid)
         if xk:
             return xk
-        if hgdj_enabled():
-            try:
-                if guid == hgdjmod.lib_guid():
-                    return vlibsmod.K_HGDJ
-            except Exception:
-                _log.debug("_vkey_for_guid_uncached failed: guid=%s", guid, exc_info=True)
-                pass
         return None
 
     def can_open_lib(self, guid):
@@ -3065,13 +3058,6 @@ def _vkey_for_guid(guid: str, _ctx=None) -> str | None:
         _log.debug("_vkey_for_guid failed: guid=%s", guid, exc_info=True)
         pass
     # <<< PRIVATE:CATVOD
-    if hgdj_enabled():
-        try:
-            if guid == hgdjmod.lib_guid():
-                return vlibsmod.K_HGDJ
-        except Exception:
-            _log.debug("_vkey_for_guid failed: guid=%s", guid, exc_info=True)
-            pass
     return None
 
 
@@ -3483,8 +3469,6 @@ async def mediadb_list(request: Request):
             _log.debug("mediadb_list failed", exc_info=True)
             pass
         # <<< PRIVATE:CATVOD
-        if hgdj_enabled():
-            guid2key[hgdjmod.lib_guid()] = vlibsmod.K_HGDJ
 
         # 1) 过滤“管理员隐藏”与“当前账号无权限”的库
         visible = []
@@ -3803,11 +3787,6 @@ async def mediadb_sum(request: Request):
         pass
     # <<< PRIVATE:CATVOD
     # 红果短剧计数（缺省关闭；未载入则为 0）
-    if hgdj_enabled():
-        n = hgdjmod.total()
-        if n:
-            payload["data"][hgdjmod.lib_guid()] = n
-            total_added += n
     if total_added:
         payload["data"]["total"] = int(payload["data"].get("total", 0)) + total_added
     # —— 媒体库可见权限 ——：无权看到的库不露计数（上游数据里若有也一并去掉）。

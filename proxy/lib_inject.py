@@ -44,8 +44,6 @@ def _all_virtual_lib_guids() -> set[str]:
         _log.debug("_all_virtual_lib_guids failed", exc_info=True)
         pass
     # <<< PRIVATE:CATVOD
-    if hgdj_enabled():
-        guids.add(hgdjmod.lib_guid())
     # T4 选片库：与其它注入库一样进虚拟库集合，可被库授权限制
     guids.add(T4_LIB_GUID)
     return guids
