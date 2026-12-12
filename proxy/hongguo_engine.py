@@ -252,6 +252,7 @@ async def ensure_running() -> bool:
     global _last_error
     if await _health_ok():
         await api_key()
+        _spawn_resolver()  # resolver 挂了自动拉起（poll 幂等）
         return True
     if _proc_alive():
         # 自己拉起的进程活着但不健康（卡死）：先停再重拉
@@ -270,6 +271,7 @@ async def ensure_running() -> bool:
             return False
         if await _health_ok():
             await api_key()
+            _spawn_resolver()
             return True
         await asyncio.sleep(0.5)
     _log.warning("hongguo engine health timeout")

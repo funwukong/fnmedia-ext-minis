@@ -326,7 +326,9 @@ async function startWorker(vid, quality, startIdx) {
     path.join(dir, '_worker.m3u8')];
   let proc;
   try {
-    proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    // 转码降优先级：播放/建库抢 CPU 时让路（nice 不存在则直跑）
+    proc = spawn('nice', ['-n', '10', FFMPEG, ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    proc.on('error', () => { proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] }); });
   } catch (e) {
     const err = new Error('转码进程启动失败：' + String((e && e.message) || e));
     err.status = 503;
