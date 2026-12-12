@@ -105,7 +105,7 @@ jobs:
         run: bash packaging/fpk/build.sh --fnpack "$PWD/.tools/fnpack"
 
       - name: 上传 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fpk-full
           path: dist/*
@@ -171,7 +171,7 @@ jobs:
         run: bash packaging/fpk/build.sh --public --fnpack "$PWD/.tools/fnpack"
 
       - name: 上传 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fpk-public
           path: dist/*
